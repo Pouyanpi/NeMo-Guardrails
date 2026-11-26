@@ -330,6 +330,14 @@ class TestGuardrailsRouting:
             guardrails.rails_engine.explain.assert_called_once()
             guardrails.rails_engine.update_llm.assert_called_once_with(mock_new_llm)
 
+    @pytest.mark.parametrize("section", ["tool_call", "tool_result"])
+    @patch("nemoguardrails.guardrails.guardrails.LLMRails.__init__", return_value=None)
+    def test_empty_per_tool_flows_allow_fallback(self, mock_llmrails_init, section):
+        config = _make_iorails_config(
+            rails={"input": {"flows": [_LLMRAILS_ONLY_INPUT_FLOW]}, section: {"per_tool": {"lookup": []}}}
+        )
+        assert isinstance(Guardrails(config=config, use_iorails=True).rails_engine, LLMRails)
+
     def test_use_iorails_true_per_tool_config_iorails_cannot_handle_raises(self):
         """LLMRails never reads tool_call.per_tool / tool_result.per_tool, so a per-tool
         config IORails cannot handle must raise instead of silently falling back to
