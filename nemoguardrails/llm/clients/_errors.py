@@ -30,6 +30,7 @@ from nemoguardrails.exceptions import (
     LLMTimeoutError,
     LLMUnsupportedParamsError,
 )
+from nemoguardrails.types import StreamErrorFrame
 
 _CONTEXT_WINDOW_KEYWORDS = [
     "context length",
@@ -157,13 +158,7 @@ def build_error_payload(
     }
 
 
-# Internal stream error markers. A chunk only counts as a terminal error frame
-# when its ``type`` is one of these, so model-generated content that merely
-# looks like an OpenAI error object cannot truncate a stream or skip output
-# rails. ``downstream_error`` carries an upstream HTTP status;
-# ``generation_error`` is a status-less generation failure;
-# ``guardrails_violation`` is emitted when a rail blocks;
-# ``internal_error`` is emitted when a rail fails to execute.
+# Values exposed in the public error envelope.
 GENERATION_ERROR_TYPE = "generation_error"
 DOWNSTREAM_ERROR_TYPE = "downstream_error"
 GUARDRAILS_VIOLATION_TYPE = "guardrails_violation"
@@ -209,14 +204,12 @@ def client_facing_message(exception: BaseException) -> str:
     return str(exception)
 
 
-def build_streaming_error_payload(exception: BaseException) -> str:
+def build_streaming_error_payload(exception: BaseException) -> StreamErrorFrame:
     """Build the JSON error chunk pushed into a stream when generation fails.
 
     Shared by both streaming backends so they emit the same envelope. A carried
-    HTTP status marks a downstream failure; otherwise any provider-supplied
-    ``type``/``code`` recovered from the message is preserved, falling back to
-    the generation markers. The ``type`` is always one of
-    :data:`STREAM_ERROR_TYPES` so the terminal-chunk detector recognizes it.
+    HTTP status marks a downstream failure. Generation failures retain the
+    provider code when available.
     """
     from nemoguardrails.utils import extract_error_json
 
@@ -240,7 +233,7 @@ def build_streaming_error_payload(exception: BaseException) -> str:
         error_type = GENERATION_ERROR_TYPE
         code = provider_code if provider_code is not None else "generation_failed"
 
-    return json.dumps(build_error_payload(message, status=status, error_type=error_type, code=code))
+    return StreamErrorFrame.from_payload(build_error_payload(message, status=status, error_type=error_type, code=code))
 
 
 def _parse_retry_after_value(value: Any) -> Optional[float]:

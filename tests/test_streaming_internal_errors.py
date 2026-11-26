@@ -29,6 +29,7 @@ from nemoguardrails.actions.rail_outcome import RailOutcome
 from nemoguardrails.exceptions import LLMCallException, StreamingNotSupportedError
 from nemoguardrails.imports import check_optional_dependency
 from nemoguardrails.testing import FakeLLMModel
+from nemoguardrails.types import StreamErrorFrame
 from tests.utils import TestChat
 
 _has_langchain_openai = check_optional_dependency("langchain_openai")
@@ -67,7 +68,8 @@ async def test_streaming_action_execution_failure():
 
     config = RailsConfig.from_content(
         config={
-            "models": [{"type": "main", "engine": "openai", "model": "gpt-3.5-turbo"}],
+            "models": [],
+            "passthrough": True,
             "rails": {
                 "output": {
                     "parallel": True,
@@ -80,22 +82,12 @@ async def test_streaming_action_execution_failure():
             },
         },
         colang_content="""
-        define user express greeting
-          "hi"
-        define flow
-          user express greeting
-          bot express greeting
-
         define subflow failing safety check
           execute failing_rail_action
         """,
     )
 
-    llm_completions = [
-        'bot express greeting\n  "Hello there! How can I help you?"',
-    ]
-
-    chat = TestChat(config, llm_completions=llm_completions, streaming=True)
+    chat = TestChat(config, llm_completions=["Hello there! How can I help you?"], streaming=True)
     chat.app.register_action(failing_rail_action)
 
     chunks = await collect_streaming_chunks(chat.app.stream_async(messages=[{"role": "user", "content": "Hi!"}]))
@@ -131,7 +123,8 @@ async def test_sequential_streaming_action_execution_failure(action_error: Excep
 
     config = RailsConfig.from_content(
         config={
-            "models": [{"type": "main", "engine": "openai", "model": "gpt-3.5-turbo"}],
+            "models": [],
+            "passthrough": True,
             "rails": {
                 "output": {
                     "parallel": False,
@@ -144,22 +137,12 @@ async def test_sequential_streaming_action_execution_failure(action_error: Excep
             },
         },
         colang_content="""
-        define user express greeting
-          "hi"
-        define flow
-          user express greeting
-          bot express greeting
-
         define subflow failing safety check
           execute failing_rail_action
         """,
     )
 
-    llm_completions = [
-        'bot express greeting\n  "Hello there! How can I help you?"',
-    ]
-
-    chat = TestChat(config, llm_completions=llm_completions, streaming=True)
+    chat = TestChat(config, llm_completions=["Hello there! How can I help you?"], streaming=True)
     chat.app.register_action(failing_rail_action)
 
     chunks = await collect_streaming_chunks(chat.app.stream_async(messages=[{"role": "user", "content": "Hi!"}]))
@@ -185,7 +168,8 @@ async def test_sequential_streaming_invalid_rail_outcome():
 
     config = RailsConfig.from_content(
         config={
-            "models": [{"type": "main", "engine": "openai", "model": "gpt-3.5-turbo"}],
+            "models": [],
+            "passthrough": True,
             "rails": {
                 "output": {
                     "parallel": False,
@@ -198,22 +182,12 @@ async def test_sequential_streaming_invalid_rail_outcome():
             },
         },
         colang_content="""
-        define user express greeting
-          "hi"
-        define flow
-          user express greeting
-          bot express greeting
-
         define subflow invalid safety check
           execute invalid_rail_action
         """,
     )
 
-    llm_completions = [
-        'bot express greeting\n  "Hello there! How can I help you?"',
-    ]
-
-    chat = TestChat(config, llm_completions=llm_completions, streaming=True)
+    chat = TestChat(config, llm_completions=["Hello there! How can I help you?"], streaming=True)
     chat.app.register_action(invalid_rail_action)
 
     chunks = await collect_streaming_chunks(chat.app.stream_async(messages=[{"role": "user", "content": "Hi!"}]))
@@ -239,7 +213,8 @@ async def test_streaming_internal_error_format():
 
     config = RailsConfig.from_content(
         config={
-            "models": [{"type": "main", "engine": "openai", "model": "gpt-3.5-turbo"}],
+            "models": [],
+            "passthrough": True,
             "rails": {
                 "output": {
                     "parallel": True,
@@ -252,22 +227,12 @@ async def test_streaming_internal_error_format():
             },
         },
         colang_content="""
-        define user express greeting
-          "hi"
-        define flow
-          user express greeting
-          bot express greeting
-
         define subflow test rail
           execute test_failing_action
         """,
     )
 
-    llm_completions = [
-        'bot express greeting\n  "Test response"',
-    ]
-
-    chat = TestChat(config, llm_completions=llm_completions, streaming=True)
+    chat = TestChat(config, llm_completions=["Test response"], streaming=True)
     chat.app.register_action(test_failing_action)
 
     chunks = await collect_streaming_chunks(chat.app.stream_async(messages=[{"role": "user", "content": "Hi!"}]))
@@ -411,6 +376,23 @@ async def test_stream_async_rejects_output_flow_without_direct_execute(parallel:
 
     with pytest.raises(StreamingNotSupportedError, match="blocking output check"):
         chat.app.stream_async(messages=[{"role": "user", "content": "Hi!"}])
+
+
+@pytest.mark.asyncio
+async def test_upstream_error_ends_stream_before_buffered_text_is_checked():
+    chat = _blocking_rail_chat(DIRECT_EXECUTE_COLANG, parallel=False)
+    error = StreamErrorFrame.from_payload({"error": {"message": "upstream unavailable", "type": "generation_error"}})
+
+    async def external_generator():
+        yield "HIGHSCORE"
+        yield error
+        pytest.fail("The buffer read past the terminal frame")
+
+    chunks = await collect_streaming_chunks(
+        chat.app.stream_async(messages=[{"role": "user", "content": "Hi!"}], generator=external_generator())
+    )
+    assert len(chunks) == 1
+    assert chunks[0] is error
 
 
 @pytest.mark.asyncio

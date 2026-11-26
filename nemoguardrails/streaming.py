@@ -19,7 +19,7 @@ import warnings
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from nemoguardrails.exceptions import StreamingNotSupportedError
-from nemoguardrails.types import ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.types import StreamErrorFrame, ToolCallChunk, ToolCallDeltaChunk
 from nemoguardrails.utils import new_uuid
 
 log = logging.getLogger(__name__)
@@ -287,25 +287,28 @@ class StreamingHandler(AsyncIterator):
                 # we only want to filter out empty strings that are created during suffix processing,
                 # not ones directly pushed by the user
                 if chunk is not None:
-                    if self.include_metadata and not isinstance(chunk, (ToolCallChunk, ToolCallDeltaChunk)):
-                        chunk_dict: Dict[str, Any] = {"text": chunk if chunk is not END_OF_STREAM else END_OF_STREAM}
-                        if chunk is END_OF_STREAM:
-                            metadata = self.current_metadata.copy() if self.current_metadata else {}
-                            metadata.setdefault("response_metadata", None)
-                            metadata.setdefault("usage_metadata", None)
-                            chunk_dict["metadata"] = metadata
-                        elif self.current_metadata:
-                            chunk_dict["metadata"] = self.current_metadata.copy()
-                        await self.queue.put(chunk_dict)
-                        if chunk is not END_OF_STREAM and "usage" in chunk_dict.get("metadata", {}):
-                            self.current_metadata.pop("usage", None)
-                    else:
-                        await self.queue.put(chunk)
+                    await self._enqueue(chunk)
 
                     # If the chunk is the special end of stream marker, mark the stream as finished.
                     if chunk is END_OF_STREAM:
                         self.streaming_finished_event.set()
                         self.top_k_nonempty_lines_event.set()
+
+    async def _enqueue(self, chunk: Union[str, ToolCallChunk, ToolCallDeltaChunk, _EndOfStream]) -> None:
+        if self.include_metadata and not isinstance(chunk, (ToolCallChunk, ToolCallDeltaChunk)):
+            chunk_dict: Dict[str, Any] = {"text": chunk}
+            if chunk is END_OF_STREAM:
+                metadata = self.current_metadata.copy() if self.current_metadata else {}
+                metadata.setdefault("response_metadata", None)
+                metadata.setdefault("usage_metadata", None)
+                chunk_dict["metadata"] = metadata
+            elif self.current_metadata:
+                chunk_dict["metadata"] = self.current_metadata.copy()
+            await self.queue.put(chunk_dict)
+            if chunk is not END_OF_STREAM and "usage" in chunk_dict.get("metadata", {}):
+                self.current_metadata.pop("usage", None)
+        else:
+            await self.queue.put(chunk)
 
     async def push_chunk(
         self,
@@ -315,7 +318,7 @@ class StreamingHandler(AsyncIterator):
         """Push text or a structured tool-call event to the stream.
 
         Args:
-            chunk: Text, completed tool calls, tool-call deltas, None, or the END_OF_STREAM sentinel.
+            chunk: Text, a terminal StreamErrorFrame, tool calls or deltas, None, or END_OF_STREAM.
             metadata: Optional metadata about the generation.
         """
         if chunk is None:
@@ -336,6 +339,16 @@ class StreamingHandler(AsyncIterator):
 
         if self.include_metadata and metadata:
             self.current_metadata.update(metadata)
+
+        if isinstance(chunk, StreamErrorFrame):
+            if self.pipe_to:
+                await self.pipe_to.push_chunk(chunk, metadata)
+            else:
+                await self._enqueue(chunk)
+                await self._enqueue(END_OF_STREAM)
+            self.streaming_finished_event.set()
+            self.top_k_nonempty_lines_event.set()
+            return
 
         if isinstance(chunk, (ToolCallChunk, ToolCallDeltaChunk)):
             await self._flush_current_chunk()

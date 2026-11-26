@@ -22,6 +22,7 @@ from typing import List, Optional, Union
 import pytest
 
 from nemoguardrails.streaming import END_OF_STREAM, StreamingHandler
+from nemoguardrails.types import StreamErrorFrame
 
 
 class StreamingConsumer:
@@ -984,3 +985,21 @@ async def test_cancelled_buffer_wait_cancels_producer():
         await waiter
     assert producer.cancelled()
     assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_terminal_error_survives_buffering_and_text_filters():
+    upstream = StreamingHandler(enable_buffer=True)
+    consumer = StreamingHandler(include_metadata=True)
+    consumer.set_pattern(prefix="prefix", suffix="suffix")
+    upstream.set_pipe_to(consumer)
+    await upstream.push_chunk("unfinished")
+    error = StreamErrorFrame.from_payload({"error": {"message": "unavailable"}})
+    await upstream.push_chunk(error)
+    await upstream.push_chunk(error)
+
+    frames = [chunk async for chunk in consumer]
+    assert len(frames) == 2
+    assert frames[0]["text"] is error
+    assert frames[1]["text"] == ""
+    assert upstream.streaming_finished_event.is_set()

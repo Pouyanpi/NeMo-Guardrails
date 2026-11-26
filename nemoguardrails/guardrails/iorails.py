@@ -83,10 +83,7 @@ from nemoguardrails.guardrails.telemetry import (
 )
 from nemoguardrails.guardrails.tool_parsing import parse_tool_definitions
 from nemoguardrails.llm.call import stream_chunk_metadata
-from nemoguardrails.llm.clients._errors import (
-    STREAM_ERROR_TYPES,
-    build_streaming_error_payload,
-)
+from nemoguardrails.llm.clients._errors import build_streaming_error_payload
 from nemoguardrails.llm.models.resources import resolve_model_resources
 from nemoguardrails.llm.taskmanager import LLMTaskManager
 from nemoguardrails.logging.explain import LLMCallInfo
@@ -108,7 +105,7 @@ from nemoguardrails.rails.llm.options import (
 )
 from nemoguardrails.streaming import END_OF_STREAM, StreamingHandler
 from nemoguardrails.tracing.constants import GuardrailsAttributes
-from nemoguardrails.types import LLMModel, LLMResponse, LLMResponseChunk, ToolCall, ToolCallChunk
+from nemoguardrails.types import LLMModel, LLMResponse, LLMResponseChunk, StreamErrorFrame, ToolCall, ToolCallChunk
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -133,32 +130,6 @@ NONSTREAM_MAX_CONCURRENCY = 256
 # AsyncWorkQueue — streams have no admission buffer, just fail-fast on the
 # semaphore).
 STREAM_MAX_CONCURRENCY = 256
-
-
-def _is_stream_error_chunk(chunk: Union[str, dict]) -> bool:
-    """True when a streamed chunk is an error/violation payload.
-
-    Covers the ``generation_error`` / ``downstream_error`` payloads pushed on a
-    generation failure and the ``guardrails_violation`` payload emitted when
-    rails block. Handles plain-string chunks and the ``{"text": ...}`` frames
-    produced when ``include_metadata=True``. The cheap ``"error"`` substring
-    guard keeps the per-chunk hot path from JSON-parsing ordinary text tokens.
-
-    The ``type`` must be one of the internal markers in ``STREAM_ERROR_TYPES``:
-    matching any object that merely has an ``error`` key would let model output
-    that looks like an OpenAI error truncate the stream and skip output rails.
-    """
-    text = chunk.get("text") if isinstance(chunk, dict) else chunk
-    if not isinstance(text, str) or '"error"' not in text:
-        return False
-    try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        return False
-    if not isinstance(parsed, dict):
-        return False
-    error_obj = parsed.get("error")
-    return isinstance(error_obj, dict) and error_obj.get("type") in STREAM_ERROR_TYPES
 
 
 def _serialize_tool_calls(tool_calls: list[ToolCall]) -> list[dict]:
@@ -1160,7 +1131,7 @@ class IORails(BaseGuardrails):
             return result
 
     @staticmethod
-    def _guardrails_violation_payload(message: str, param: str) -> str:
+    def _guardrails_violation_payload(message: str, param: str) -> StreamErrorFrame:
         """Build the JSON error payload emitted when a streaming rail blocks the request.
 
         Shared by every streaming block path so they all surface the same
@@ -1168,7 +1139,7 @@ class IORails(BaseGuardrails):
         rail family blocked (``input_rails`` / ``tool_result_rails`` / ``tool_call_rails`` /
         ``output_rails``).
         """
-        return json.dumps(
+        return StreamErrorFrame.from_payload(
             {
                 "error": {
                     "message": message,
@@ -1872,7 +1843,6 @@ class IORails(BaseGuardrails):
                             f"Blocked by tool result rails: {client_reason(tool_result)}", "tool_result_rails"
                         )
                     )
-                    await streaming_handler.push_chunk(END_OF_STREAM)  # type: ignore[arg-type]
                     return
 
                 # Step 1: Input rails (non-streaming)
@@ -1892,7 +1862,6 @@ class IORails(BaseGuardrails):
                             f"Blocked by input rails: {client_reason(input_result)}", "input_rails"
                         )
                     )
-                    await streaming_handler.push_chunk(END_OF_STREAM)  # type: ignore[arg-type]
                     return
 
                 # Input rails finish before the first token, so the rewrite reaches the model
@@ -1963,9 +1932,7 @@ class IORails(BaseGuardrails):
                 # streaming path.
                 if self._metrics_enabled:
                     record_request_error(e)
-                error_payload = build_streaming_error_payload(e)
-                await streaming_handler.push_chunk(error_payload)
-                await streaming_handler.push_chunk(END_OF_STREAM)  # type: ignore[arg-type]
+                await streaming_handler.push_chunk(build_streaming_error_payload(e))
             finally:
                 elapsed_ms = (time.monotonic() - t0) * 1000
                 log.info("[%s] generation task completed time=%.1fms", req_id, elapsed_ms)
@@ -2044,7 +2011,10 @@ class IORails(BaseGuardrails):
 
                                     async for chunk in base_iterator:
                                         if chunk is not None:
-                                            if _is_stream_error_chunk(chunk):
+                                            if isinstance(
+                                                chunk.get("text") if isinstance(chunk, dict) else chunk,
+                                                StreamErrorFrame,
+                                            ):
                                                 error_emitted = True
                                             if self._content_capture_enabled:
                                                 # Plain strings are the normal path.
@@ -2151,15 +2121,14 @@ class IORails(BaseGuardrails):
 
         async for chunk_batch in buffer_strategy(streaming_handler):
             user_output_chunks = chunk_batch.user_output_chunks
-            bot_response_chunk = buffer_strategy.format_chunks(chunk_batch.processing_context)
-
             # If the batch contains an error chunk (generation or downstream HTTP),
             # yield it directly and stop — don't feed error JSON through output rails.
-            for chunk in user_output_chunks:
-                if _is_stream_error_chunk(chunk):
-                    yield chunk
-                    return
+            error = chunk_batch.terminal_error
+            if error is not None:
+                yield error
+                return
 
+            bot_response_chunk = buffer_strategy.format_chunks(chunk_batch.processing_context)
             if stream_first:
                 for chunk in user_output_chunks:
                     yield chunk

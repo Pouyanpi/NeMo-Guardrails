@@ -35,6 +35,7 @@ from nemoguardrails.server import api
 from nemoguardrails.server.api import _format_streaming_response
 from nemoguardrails.server.schemas.openai import GuardrailsChatCompletionRequest
 from nemoguardrails.testing.fake_model import FakeLLMModel
+from nemoguardrails.types import StreamErrorFrame
 
 LIVE_TEST_MODE = os.environ.get("LIVE_TEST_MODE") or os.environ.get("TEST_LIVE_MODE")
 
@@ -1424,13 +1425,25 @@ async def test_streaming_rail_execution_failure_is_terminal(as_dict):
             "code": "rail_execution_failure",
         }
     }
-    stream = _create_test_stream([error if as_dict else json.dumps(error), "Unchecked content"])
+    stream = _create_test_stream([error if as_dict else StreamErrorFrame.from_payload(error), "Unchecked content"])
 
     frames = [frame async for frame in _format_streaming_response(stream, model_name="test-model")]
 
     assert len(frames) == 2
     assert json.loads(frames[0][6:]) == error
     assert frames[1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+async def test_streamed_text_and_error_with_identical_json_remain_distinct():
+    frame = StreamErrorFrame.from_payload(
+        {"error": {"message": "unavailable", "type": "generation_error", "param": None, "code": "generation_failed"}}
+    )
+    stream = _create_test_stream([str(frame), frame])
+    frames = [item async for item in _format_streaming_response(stream, model_name="test")]
+    assert json.loads(frames[0][6:])["choices"][0]["delta"]["content"] == str(frame)
+    assert json.loads(frames[1][6:]) == json.loads(frame)
+    assert frames[2:] == ["data: [DONE]\n\n"]
 
 
 @pytest.mark.parametrize("use_iorails", [False, True], ids=["legacy", "iorails-fallback"])
