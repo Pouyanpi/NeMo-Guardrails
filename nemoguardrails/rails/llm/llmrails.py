@@ -107,7 +107,7 @@ from nemoguardrails.rails.llm.utils import (
     get_history_cache_key,
 )
 from nemoguardrails.streaming import END_OF_STREAM, StreamingHandler
-from nemoguardrails.types import LLMModel, ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.types import LLMMessages, LLMModel, ToolCallChunk, ToolCallDeltaChunk
 from nemoguardrails.utils import (
     get_or_create_event_loop,
     new_event_dict,
@@ -863,7 +863,7 @@ class LLMRails(BaseGuardrails):
     async def generate_async(
         self,
         prompt: Optional[str] = None,
-        messages: Optional[List[dict]] = None,
+        messages: Optional[Union[LLMMessages, List[dict]]] = None,
         options: Optional[Union[dict, GenerationOptions]] = None,
         state: Optional[Union[dict, State]] = None,
         streaming_handler: Optional[StreamingHandler] = None,
@@ -904,6 +904,9 @@ class LLMRails(BaseGuardrails):
         if prompt is not None:
             # Currently, we transform the prompt request into a single turn conversation
             messages = [{"role": "user", "content": prompt}]
+
+        # Colang consumes the original dictionaries, including extension fields.
+        messages = cast(Optional[List[dict]], messages)
 
         # If a state object is specified, then we switch to "generation options" mode.
         # This is because we want the output to be a GenerationResponse which will contain
@@ -953,12 +956,8 @@ class LLMRails(BaseGuardrails):
 
         # If we have generation options, we also add them to the context
         if gen_options:
-            messages = [
-                {
-                    "role": "context",
-                    "content": {"generation_options": gen_options.model_dump()},
-                }
-            ] + (messages or [])
+            context_message: dict = {"role": "context", "content": {"generation_options": gen_options.model_dump()}}
+            messages = [context_message, *(messages or [])]
 
         # If the last message is from the assistant, rather than the user, then
         # we move that to the `$bot_message` variable. This is to enable a more
@@ -973,7 +972,7 @@ class LLMRails(BaseGuardrails):
             and gen_options.rails.dialog is False
         ):
             # We already have the first message with a context update, so we use that
-            messages[0]["content"]["bot_message"] = messages[-1]["content"]  # ty: ignore[invalid-assignment]
+            messages[0]["content"]["bot_message"] = messages[-1]["content"]
             messages = messages[0:-1]
 
         # TODO: Add support to load back history of events, next to history of messages
@@ -1335,7 +1334,7 @@ class LLMRails(BaseGuardrails):
     def stream_async(
         self,
         prompt: Optional[str] = None,
-        messages: Optional[List[dict]] = None,
+        messages: Optional[Union[LLMMessages, List[dict]]] = None,
         options: Optional[Union[dict, GenerationOptions]] = None,
         state: Optional[Union[dict, State]] = None,
         include_metadata: Literal[False] = False,
@@ -1347,7 +1346,7 @@ class LLMRails(BaseGuardrails):
     def stream_async(
         self,
         prompt: Optional[str] = None,
-        messages: Optional[List[dict]] = None,
+        messages: Optional[Union[LLMMessages, List[dict]]] = None,
         options: Optional[Union[dict, GenerationOptions]] = None,
         state: Optional[Union[dict, State]] = None,
         include_metadata: Literal[True] = ...,
@@ -1358,7 +1357,7 @@ class LLMRails(BaseGuardrails):
     def stream_async(
         self,
         prompt: Optional[str] = None,
-        messages: Optional[List[dict]] = None,
+        messages: Optional[Union[LLMMessages, List[dict]]] = None,
         options: Optional[Union[dict, GenerationOptions]] = None,
         state: Optional[Union[dict, State]] = None,
         include_metadata: Optional[bool] = False,
@@ -1367,6 +1366,7 @@ class LLMRails(BaseGuardrails):
     ) -> AsyncIterator[Union[str, dict, ToolCallChunk, ToolCallDeltaChunk]]:
         """Simplified interface for getting directly the streamed tokens from the LLM."""
 
+        messages = cast(Optional[List[dict]], messages)
         if include_generation_metadata is not None:
             warnings.warn(
                 "include_generation_metadata is deprecated, use include_metadata instead. "
@@ -1458,7 +1458,7 @@ class LLMRails(BaseGuardrails):
     def generate(
         self,
         prompt: Optional[str] = None,
-        messages: Optional[List[dict]] = None,
+        messages: Optional[Union[LLMMessages, List[dict]]] = None,
         options: Optional[Union[dict, GenerationOptions]] = None,
         state: Optional[dict] = None,
     ):
@@ -1594,7 +1594,7 @@ class LLMRails(BaseGuardrails):
 
     async def check_async(
         self,
-        messages: List[dict],
+        messages: Union[LLMMessages, List[dict]],
         rail_types: Optional[List[RailType]] = None,
         *,
         tools: Optional[List[dict]] = None,
@@ -1652,6 +1652,7 @@ class LLMRails(BaseGuardrails):
             RailTypeNotConfiguredError: If a requested rail type has no
                 configured flows.
         """
+        messages = cast(List[dict], messages)
         _reject_tools(tools)
         if rail_types is not None:
             _reject_tool_rail_types(rail_types)
@@ -1697,7 +1698,7 @@ class LLMRails(BaseGuardrails):
 
     def check(
         self,
-        messages: List[dict],
+        messages: Union[LLMMessages, List[dict]],
         rail_types: Optional[List[RailType]] = None,
         *,
         tools: Optional[List[dict]] = None,

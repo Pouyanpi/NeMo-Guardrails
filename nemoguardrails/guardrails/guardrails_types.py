@@ -19,15 +19,13 @@ from collections.abc import Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Optional, TypeAlias
+from typing import Any, Optional
 
 from nemoguardrails.actions.rail_outcome import RailOutcome
 from nemoguardrails.rails.llm.options import MAX_QUOTED_IDENTITY_LENGTH, ToolViolation
+from nemoguardrails.types import LLMMessage as LLMMessage
+from nemoguardrails.types import LLMMessages as LLMMessages
 from nemoguardrails.types import LLMResponse, UsageInfo
-
-# LLMMessage can contain role/content, plus optional tool_calls / tool_call_id / name; content may be None
-LLMMessage: TypeAlias = dict[str, Any]
-LLMMessages: TypeAlias = list[LLMMessage]
 
 
 def current_user_turn_index(messages: LLMMessages) -> Optional[int]:
@@ -38,7 +36,7 @@ def current_user_turn_index(messages: LLMMessages) -> Optional[int]:
     return None
 
 
-def last_user_content(messages: LLMMessages) -> str:
+def last_user_content(messages: LLMMessages) -> str | list[dict[str, Any]] | dict[str, Any] | None:
     """Return the content of the turn being checked, or "" as the library actions expect."""
     index = current_user_turn_index(messages)
     return "" if index is None else messages[index]["content"]
@@ -258,7 +256,7 @@ def quoted_identity(value: object) -> str:
     return truncate(value, MAX_QUOTED_IDENTITY_LENGTH)
 
 
-def serialize_prompt(messages: list[dict]) -> str:
+def serialize_prompt(messages: LLMMessages) -> str:
     """Render a chat message list to a role-labeled string for GenerationLog's ``prompt``.
 
     Content parity with LLMRails' logged prompt, not byte-for-byte format parity: each

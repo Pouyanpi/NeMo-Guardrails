@@ -19,6 +19,8 @@ PUBLIC_TYPE_NAMES = [
     "ChatMessage",
     "FinishReason",
     "LLMFramework",
+    "LLMMessage",
+    "LLMMessages",
     "LLMModel",
     "LLMResponse",
     "LLMResponseChunk",
@@ -56,11 +58,21 @@ def test_top_level_and_llm_export_same_object(name):
     assert getattr(llm, name) is canonical
 
 
+def test_guardrails_message_imports_share_the_canonical_types():
+    from nemoguardrails.guardrails import guardrails_types
+    from nemoguardrails.types import LLMMessage, LLMMessages
+
+    assert guardrails_types.LLMMessage is LLMMessage
+    assert guardrails_types.LLMMessages is LLMMessages
+
+
 def test_direct_from_imports_top_level():
     from nemoguardrails import (  # noqa: F401
         ChatMessage,
         FinishReason,
         LLMFramework,
+        LLMMessage,
+        LLMMessages,
         LLMModel,
         LLMResponse,
         LLMResponseChunk,
@@ -76,6 +88,8 @@ def test_direct_from_imports_llm_subpackage():
         ChatMessage,
         FinishReason,
         LLMFramework,
+        LLMMessage,
+        LLMMessages,
         LLMModel,
         LLMResponse,
         LLMResponseChunk,

@@ -17,7 +17,7 @@
 
 import logging
 import os
-from typing import List, Optional
+from typing import List, Optional, cast
 
 import chainlit as cl
 
@@ -138,7 +138,7 @@ async def on_message(message: cl.Message):
 
         if streaming_unsupported:
             result = await llm_rails.generate_async(messages=messages)
-            full_response = result.get("content", str(result)) if isinstance(result, dict) else str(result)
+            full_response = cast(dict, result).get("content", str(result)) if isinstance(result, dict) else str(result)
             response_msg.content = full_response
             await response_msg.update()
 

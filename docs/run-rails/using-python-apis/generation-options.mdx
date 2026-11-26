@@ -388,6 +388,14 @@ def generate(
 ) -> Union[LLMMessage, GenerationResponse]:
 ```
 
+`LLMMessage` and `LLMMessages` are available from `nemoguardrails.types`. Use `LLMMessages` to annotate a history that you build before passing it to the rails.
+
+```python
+from nemoguardrails.types import LLMMessages
+
+messages: LLMMessages = [{"role": "user", "content": "Hello"}]
+```
+
 Three argument-handling details differ from `LLMRails`:
 
 - When you pass both `prompt` and `messages`, `IORails` uses `messages` and ignores `prompt`.

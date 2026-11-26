@@ -15,10 +15,8 @@
 
 """Public LLM types for NeMo Guardrails.
 
-This module defines the stable, public dataclasses and Protocols that make
-up the LLM interop surface for NeMo Guardrails. The types are implemented
-as plain Python dataclasses (not Pydantic) so they remain lightweight and
-introduce no additional runtime dependencies for downstream integrators.
+This module defines conversation dictionaries, model dataclasses, and protocols
+for LLM interop in NeMo Guardrails. These types use the standard library.
 
 The public surface defined here is stable across minor versions: breaking
 changes are reserved for major version bumps. Custom ``LLMModel`` and
@@ -27,15 +25,31 @@ this module so they stay aligned with the canonical definitions.
 """
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Protocol, Union, runtime_checkable
+from typing import (
+    Any,
+    AsyncIterator,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Protocol,
+    Required,
+    TypeAlias,
+    TypedDict,
+    Union,
+    runtime_checkable,
+)
 
 __all__ = [
     "ChatMessage",
     "FinishReason",
     "HistoryToolCall",
     "LLMFramework",
+    "LLMMessage",
+    "LLMMessages",
     "LLMModel",
     "LLMResponse",
     "LLMResponseChunk",
@@ -48,6 +62,29 @@ __all__ = [
     "ToolCallFunctionDelta",
     "UsageInfo",
 ]
+
+
+class LLMMessage(TypedDict, total=False):
+    """A Guardrails conversation entry, before conversion to a model's ChatMessage.
+
+    The role determines the payload. Context messages carry a dictionary,
+    event messages carry an event, and tool-call turns can omit content.
+    """
+
+    role: Required[str]
+    content: str | list[dict[str, Any]] | dict[str, Any] | None
+    event: dict[str, Any]
+    tool_calls: list[dict[str, Any]] | None
+    tool_call_id: str
+    name: str | None
+    refusal: str | None
+    events: list[dict[str, Any]]
+    function_call: dict[str, Any] | None
+    reasoning: str | None
+    provider_metadata: dict[str, Any]
+
+
+LLMMessages: TypeAlias = list[LLMMessage]
 
 
 class Role(str, Enum):
@@ -216,7 +253,7 @@ class ChatMessage:
         return payload
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any], *, preserve_tool_arguments: bool = False) -> "ChatMessage":
+    def from_dict(cls, d: Mapping[str, Any], *, preserve_tool_arguments: bool = False) -> "ChatMessage":
         """Create a ChatMessage from a dict.
 
         Accepts both the canonical nested tool call format

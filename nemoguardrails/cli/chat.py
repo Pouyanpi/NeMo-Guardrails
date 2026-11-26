@@ -16,7 +16,7 @@ import asyncio
 import json
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple, Union, cast
+from typing import Dict, List, Optional, cast
 
 import aiohttp
 import typer
@@ -36,7 +36,7 @@ from nemoguardrails.logging.verbose import console
 from nemoguardrails.rails.llm.options import (
     GenerationResponse,
 )
-from nemoguardrails.types import ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.types import LLMMessage, LLMMessages, ToolCallChunk, ToolCallDeltaChunk
 from nemoguardrails.utils import get_or_create_event_loop, new_event_dict, new_uuid
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -72,7 +72,7 @@ async def _run_chat_v1_0(
     else:
         rails_app = None
 
-    history = []
+    history: LLMMessages = []
     # And go into the default listening loop.
     while True:
         console.print("")
@@ -112,9 +112,7 @@ async def _run_chat_v1_0(
             else:
                 if rails_app is None:
                     raise RuntimeError("Rails App is None")
-                response: Union[str, Dict, GenerationResponse, Tuple[Dict, Dict]] = await rails_app.generate_async(
-                    messages=history
-                )
+                response = await rails_app.generate_async(messages=history)
 
                 # Handle different return types from generate_async
                 if isinstance(response, tuple) and len(response) == 2:
@@ -168,7 +166,7 @@ async def _run_chat_v1_0(
                         # We print bot messages in green.
                         console.print("[green]" + f"{bot_message['content']}" + "[/]")
 
-        history.append(bot_message)
+        history.append(cast(LLMMessage, bot_message))
 
 
 @dataclass

@@ -41,7 +41,7 @@ from nemoguardrails.llm.models.resources import (
     resolve_model_resources,
 )
 from nemoguardrails.rails.llm.config import Model
-from nemoguardrails.types import LLMModel, LLMResponse, LLMResponseChunk
+from nemoguardrails.types import LLMMessages, LLMModel, LLMResponse, LLMResponseChunk
 
 log = logging.getLogger(__name__)
 
@@ -171,13 +171,13 @@ class ModelRuntime:
     def provider_name(self, model_type: str) -> str:
         return self.llms[model_type].provider_name or "unknown"
 
-    async def model_call(self, model_type: str, messages: list[dict], **kwargs: Any) -> LLMResponse:
+    async def model_call(self, model_type: str, messages: LLMMessages, **kwargs: Any) -> LLMResponse:
         return await llm_call(self.llms[model_type], messages, llm_params=kwargs)
 
     async def stream_model_call(
         self,
         model_type: str,
-        messages: list[dict],
+        messages: LLMMessages,
         *,
         chunk_consumer: Callable[[LLMResponseChunk], Awaitable[None]],
         **kwargs: Any,

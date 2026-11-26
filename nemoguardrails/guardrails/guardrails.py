@@ -34,7 +34,6 @@ from nemoguardrails.deprecation import warn_at_caller_outside_package
 from nemoguardrails.embeddings.index import EmbeddingsIndex
 from nemoguardrails.embeddings.providers.base import EmbeddingModel
 from nemoguardrails.guardrails import configure_logging
-from nemoguardrails.guardrails.guardrails_types import LLMMessages
 from nemoguardrails.guardrails.iorails import REFUSAL_MESSAGE, IORails
 from nemoguardrails.logging.explain import ExplainInfo
 from nemoguardrails.rails.llm.config import RailsConfig
@@ -45,7 +44,7 @@ from nemoguardrails.rails.llm.llmrails import (
     config_py_files,
 )
 from nemoguardrails.rails.llm.options import GenerationOptions, GenerationResponse, RailsResult, RailType
-from nemoguardrails.types import LLMModel, ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.types import LLMMessage, LLMMessages, LLMModel, ToolCallChunk, ToolCallDeltaChunk
 
 log = logging.getLogger(__name__)
 
@@ -266,7 +265,7 @@ class Guardrails(BaseGuardrails):
         messages: LLMMessages | None = None,
         options: Optional[Union[dict, GenerationOptions]] = None,
         **kwargs,
-    ) -> Union[str, dict, GenerationResponse, Tuple[dict, dict]]:
+    ) -> Union[str, LLMMessage, dict, GenerationResponse, Tuple[dict, dict]]:
         """Generate an LLM response synchronously with guardrails applied.
         Supported in both IORails and LLMRails
         """
@@ -278,7 +277,7 @@ class Guardrails(BaseGuardrails):
         messages: LLMMessages | None = None,
         options: Optional[Union[dict, GenerationOptions]] = None,
         **kwargs,
-    ) -> str | dict | GenerationResponse | tuple[dict, dict]:
+    ) -> str | LLMMessage | dict | GenerationResponse | tuple[dict, dict]:
         """Generate an LLM response asynchronously with guardrails applied.
         Supported by both LLMRails and IORails
         """
@@ -431,7 +430,7 @@ class Guardrails(BaseGuardrails):
 
     async def check_async(
         self,
-        messages: List[dict],
+        messages: LLMMessages,
         rail_types: Optional[List[RailType]] = None,
         *,
         tools: Optional[List[dict]] = None,
@@ -444,7 +443,7 @@ class Guardrails(BaseGuardrails):
 
     def check(
         self,
-        messages: List[dict],
+        messages: LLMMessages,
         rail_types: Optional[List[RailType]] = None,
         *,
         tools: Optional[List[dict]] = None,

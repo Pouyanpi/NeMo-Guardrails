@@ -15,10 +15,9 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from nemoguardrails.guardrails.guardrails import Guardrails
 from nemoguardrails.rails.llm.options import RailType
+from nemoguardrails.types import LLMMessages
 from tests.recorded.rails.helpers import async_chunks, build_rails
 from tests.recorded.rails_config import RailsConfigSource, load_config
 from tests.utils import FakeLLMModel
@@ -26,7 +25,7 @@ from tests.utils import FakeLLMModel
 
 async def check_rails(
     config: RailsConfigSource,
-    messages: list[dict[str, Any]],
+    messages: LLMMessages,
     *,
     rail_types: tuple[RailType, ...] | None = None,
 ):
@@ -34,7 +33,7 @@ async def check_rails(
     return await rails.check_async(messages, rail_types=list(rail_types) if rail_types is not None else None)
 
 
-async def check_iorails(config: RailsConfigSource, messages: list[dict], rail_types: tuple[RailType, ...]):
+async def check_iorails(config: RailsConfigSource, messages: LLMMessages, rail_types: tuple[RailType, ...]):
     """Run rails through Guardrails, asserting IORails is the engine that served them.
 
     Entered as a context manager so shutdown closes the engine's aiohttp session. Left open,
@@ -50,7 +49,7 @@ async def check_iorails(config: RailsConfigSource, messages: list[dict], rail_ty
 async def generate_with_fake_main(
     config: RailsConfigSource,
     main_output: str,
-    messages: list[dict[str, Any]],
+    messages: LLMMessages,
 ):
     rails = build_rails(config, llm=FakeLLMModel(responses=[main_output]))
     return await rails.generate_async(
@@ -62,7 +61,7 @@ async def generate_with_fake_main(
 async def stream_with_fake_main(
     config: RailsConfigSource,
     main_output: str,
-    messages: list[dict[str, Any]],
+    messages: LLMMessages,
 ):
     rails = build_rails(config, streaming=True)
     chunks = []

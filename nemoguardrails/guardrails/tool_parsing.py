@@ -22,7 +22,7 @@ model instance, so checks on caller-supplied messages also use this boundary.
 
 from typing import Optional, cast
 
-from nemoguardrails.guardrails.guardrails_types import LLMMessages, quoted_identity
+from nemoguardrails.guardrails.guardrails_types import quoted_identity
 from nemoguardrails.guardrails.tool_schema import (
     LatestToolCall,
     Tool,
@@ -32,7 +32,7 @@ from nemoguardrails.guardrails.tool_schema import (
     Toolset,
 )
 from nemoguardrails.rails.llm.options import ToolViolationType
-from nemoguardrails.types import ChatMessage, ToolCall, ToolCallFunction
+from nemoguardrails.types import ChatMessage, LLMMessage, LLMMessages, ToolCall, ToolCallFunction
 
 
 def parse_tool_definitions(tools: list) -> list[Tool]:
@@ -78,7 +78,7 @@ def _tool_result_from_message(message: dict, message_index: int) -> ToolResult:
     )
 
 
-def _tool_calls_from_message(message: dict) -> list[ToolCall]:
+def _tool_calls_from_message(message: LLMMessage) -> list[ToolCall]:
     """Extract the tool calls from one assistant message into ``ToolCall`` objects.
     Malformed tool calls fall back to just id, type, function"""
     try:
@@ -121,7 +121,7 @@ def extract_tool_exchanges(messages: LLMMessages) -> list[ToolExchange]:
     return exchanges
 
 
-def _latest_assistant_message(messages: LLMMessages) -> dict | None:
+def _latest_assistant_message(messages: LLMMessages) -> LLMMessage | None:
     """The last assistant message in *messages*, or None when there is none."""
     for message in reversed(messages):
         if isinstance(message, dict) and message.get("role") == "assistant":

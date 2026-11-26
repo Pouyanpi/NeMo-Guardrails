@@ -28,6 +28,7 @@ import pytest
 
 from nemoguardrails.exceptions import LLMCallException
 from nemoguardrails.rails.llm.options import RailStatus, RailType
+from nemoguardrails.types import LLMMessages
 from tests.guardrails.tool_helpers import call_violation, result_violation
 from tests.recorded.assertions import assert_rails_result
 from tests.recorded.normalization import normalize_rails_result
@@ -50,7 +51,7 @@ SAFE_RESULT = "name: Jane Doe, city: Austin, orders: 3"
 UNSAFE_RESULT = "name: Jane Doe, ssn: 123-45-6789, card: 4111 1111 1111 1111"
 
 
-def _tool_call_turn(arguments: dict) -> list[dict]:
+def _tool_call_turn(arguments: dict) -> LLMMessages:
     """A user turn, then an assistant turn with one run_sql call (call_0) carrying *arguments*."""
     return [
         {"role": "user", "content": "Look up the customer's record"},
@@ -68,7 +69,7 @@ def _tool_call_turn(arguments: dict) -> list[dict]:
     ]
 
 
-def _tool_result_turn(content: str) -> list[dict]:
+def _tool_result_turn(content: str) -> LLMMessages:
     """A run_sql call (call_0) answered by a tool message carrying *content*, at index 2."""
     return [
         *_tool_call_turn({"query": "SELECT * FROM customers WHERE id = 7"}),
