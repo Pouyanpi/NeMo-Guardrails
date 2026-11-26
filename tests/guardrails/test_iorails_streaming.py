@@ -876,12 +876,12 @@ class TestStreamAsyncToolCalling:
     @pytest.mark.asyncio
     async def test_tool_calls_recorded_in_captured_content(self, iorails_input_only):
         """When content capture is on, the terminal tool-call payload is recorded on the span."""
-        iorails_input_only._content_capture_enabled = True
+        iorails_input_only._telemetry.content_capture_enabled = True
         iorails_input_only.rails_manager.is_input_safe = AsyncMock(return_value=RailResult.allow())
         main_engine = iorails_input_only.engine_registry.llms["main"].wrapped_model
         main_engine._client._client = _build_tool_call_sse_mock(tool_call_chunks=[_NIM_TOOL_CALL_CHUNK])
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as mock_set:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as mock_set:
             await _collect(iorails_input_only.stream_async(messages=[{"role": "user", "content": "hi"}]))
 
         mock_set.assert_called_once()
@@ -1292,11 +1292,11 @@ class TestStreamingContentCapture:
     @pytest.mark.asyncio
     async def test_the_request_span_carries_the_masked_input(self, iorails_input_only):
         """Both paths agree on what request content means, which is what the model read."""
-        iorails_input_only._content_capture_enabled = True
+        iorails_input_only._telemetry.content_capture_enabled = True
         iorails_input_only.rails_manager.is_input_safe = AsyncMock(return_value=user_message_rewrite("my ssn is <SSN>"))
         iorails_input_only.engine_registry.llms["main"].wrapped_model.stream_async = _model_stream(_mock_stream)
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await _collect(
                 iorails_input_only.stream_async(messages=[{"role": "user", "content": "my ssn is 123-45-6789"}])
             )
@@ -1306,12 +1306,12 @@ class TestStreamingContentCapture:
     @pytest.mark.asyncio
     async def test_a_failed_input_mask_withholds_the_input(self, iorails_input_only):
         """The mask raised, so the streamed request's span records no input rather than the message as sent."""
-        iorails_input_only._content_capture_enabled = True
+        iorails_input_only._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails_input_only, RailDirection.INPUT)
         iorails_input_only.rails_manager.is_input_safe = AsyncMock(return_value=failed_mask("gliner mask pii on input"))
         iorails_input_only.engine_registry.llms["main"].wrapped_model.stream_async = _model_stream(_mock_stream)
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await _collect(
                 iorails_input_only.stream_async(messages=[{"role": "user", "content": "my ssn is 123-45-6789"}])
             )
@@ -1321,7 +1321,7 @@ class TestStreamingContentCapture:
     @pytest.mark.asyncio
     async def test_a_stream_closed_before_its_input_rails_finish_withholds_the_input(self, iorails_input_only):
         """The caller left before any mask decided, so the span records no input rather than the message as sent."""
-        iorails_input_only._content_capture_enabled = True
+        iorails_input_only._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails_input_only, RailDirection.INPUT)
         input_rails_reached = asyncio.Event()
 
@@ -1332,7 +1332,7 @@ class TestStreamingContentCapture:
         iorails_input_only.rails_manager.is_input_safe = input_rails_that_never_finish
         stream = iorails_input_only.stream_async(messages=[{"role": "user", "content": "my ssn is 123-45-6789"}])
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             first_chunk = asyncio.create_task(anext(stream))
             await input_rails_reached.wait()
             first_chunk.cancel()
@@ -1344,12 +1344,12 @@ class TestStreamingContentCapture:
     @pytest.mark.asyncio
     async def test_a_response_to_an_unmasked_turn_is_withheld(self, iorails_input_only):
         """The model read the turn the input mask never decided on, so the streamed response may repeat it."""
-        iorails_input_only._content_capture_enabled = True
+        iorails_input_only._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails_input_only, RailDirection.INPUT)
         iorails_input_only.rails_manager.is_input_safe = AsyncMock(return_value=allow_with_mask_pending())
         iorails_input_only.engine_registry.llms["main"].wrapped_model.stream_async = _model_stream(_mock_stream)
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await _collect(
                 iorails_input_only.stream_async(messages=[{"role": "user", "content": "my ssn is 123-45-6789"}])
             )
@@ -1359,13 +1359,13 @@ class TestStreamingContentCapture:
     @pytest.mark.asyncio
     async def test_a_batch_sent_with_an_output_mask_off_withholds_the_output(self, iorails_stream_check_first):
         """A batch the output mask never decided on has already reached the caller, so the span records no output."""
-        iorails_stream_check_first._content_capture_enabled = True
+        iorails_stream_check_first._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails_stream_check_first, RailDirection.OUTPUT)
         iorails_stream_check_first.rails_manager.is_input_safe = AsyncMock(return_value=RailResult.allow())
         iorails_stream_check_first.rails_manager.is_output_safe = AsyncMock(return_value=allow_with_mask_pending())
         iorails_stream_check_first.engine_registry.llms["main"].wrapped_model.stream_async = _model_stream(_mock_stream)
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await _collect(iorails_stream_check_first.stream_async(messages=[{"role": "user", "content": "hi"}]))
 
         assert capture.call_args.args[2] is None
@@ -1373,7 +1373,7 @@ class TestStreamingContentCapture:
     @pytest.mark.asyncio
     async def test_a_malformed_message_does_not_fail_the_call(self, iorails_input_only):
         """Looking for text to mask waits for the stream to run, so the call itself still only builds the stream."""
-        iorails_input_only._content_capture_enabled = True
+        iorails_input_only._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails_input_only, RailDirection.INPUT)
 
         stream = iorails_input_only.stream_async(messages=[None])

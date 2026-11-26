@@ -615,25 +615,25 @@ class TestToolRailBlockMetrics:
 
     @pytest.mark.asyncio
     async def test_nonstream_tool_result_block_records_input_metric(self, iorails):
-        iorails._metrics_enabled = True
-        with patch("nemoguardrails.guardrails.iorails.record_request_blocked") as record_blocked:
+        iorails._telemetry.metrics_enabled = True
+        with patch("nemoguardrails.guardrails.telemetry.record_request_blocked") as record_blocked:
             result = await iorails.generate_async(messages=make_tool_conversation(result_call_id="call_999"))
         assert result == {"role": "assistant", "content": REFUSAL_MESSAGE}
         record_blocked.assert_called_once_with(RailDirection.INPUT)
 
     @pytest.mark.asyncio
     async def test_nonstream_tool_call_block_records_output_metric(self, iorails):
-        iorails._metrics_enabled = True
+        iorails._telemetry.metrics_enabled = True
         _inject_json_response(iorails, _tool_call_payload("rm_rf", "{}"))
-        with patch("nemoguardrails.guardrails.iorails.record_request_blocked") as record_blocked:
+        with patch("nemoguardrails.guardrails.telemetry.record_request_blocked") as record_blocked:
             result = await iorails.generate_async(messages=MESSAGES, options={"llm_params": LLM_PARAMS})
         assert result.response == [{"role": "assistant", "content": REFUSAL_MESSAGE}]
         record_blocked.assert_called_once_with(RailDirection.OUTPUT)
 
     @pytest.mark.asyncio
     async def test_streamed_tool_result_block_records_input_metric(self, iorails):
-        iorails._metrics_enabled = True
-        with patch("nemoguardrails.guardrails.iorails.record_request_blocked") as record_blocked:
+        iorails._telemetry.metrics_enabled = True
+        with patch("nemoguardrails.guardrails.telemetry.record_request_blocked") as record_blocked:
             chunks = await _collect(iorails.stream_async(make_tool_conversation(result_call_id="call_999")))
         assert _stream_violation_chunks(chunks)
         record_blocked.assert_called_once_with(RailDirection.INPUT)
@@ -642,10 +642,10 @@ class TestToolRailBlockMetrics:
     async def test_streamed_tool_call_block_records_metric_and_captures(self, iorails):
         # Enable both metrics and content capture so the block records the OUTPUT metric
         # and appends the violation payload to the captured output.
-        iorails._metrics_enabled = True
-        iorails._content_capture_enabled = True
+        iorails._telemetry.metrics_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         _inject_sse_stream(iorails, _tool_call_sse_lines("rm_rf", ["{}"]))
-        with patch("nemoguardrails.guardrails.iorails.record_request_blocked") as record_blocked:
+        with patch("nemoguardrails.guardrails.telemetry.record_request_blocked") as record_blocked:
             chunks = await _collect(iorails.stream_async(MESSAGES, options={"llm_params": LLM_PARAMS}))
         violations = _stream_violation_chunks(chunks)
         assert len(violations) == 1

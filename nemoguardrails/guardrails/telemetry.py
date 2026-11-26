@@ -31,7 +31,7 @@ import os
 import secrets
 import time
 import warnings
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -956,6 +956,61 @@ class TracedRequest(NamedTuple):
 
     span: Optional["Span"]
     request_id: str
+
+    def capture_content(self, messages: Optional[LLMMessages], output: Optional[str]) -> None:
+        """Record the content the pipeline selected for this request."""
+        set_request_content(self.span, messages, output)
+
+
+class _RequestTelemetry:
+    """The tracing and metrics policy for one IORails engine."""
+
+    def __init__(self, tracing: Optional["TracingConfig"], metrics: Optional["MetricsConfig"]) -> None:
+        tracing_enabled = is_tracing_enabled(tracing)
+        self.tracer = get_tracer() if tracing_enabled else None
+        self.metrics_enabled = are_metrics_enabled(metrics)
+        self.content_capture_enabled = tracing_enabled and is_content_capture_enabled(tracing)
+        self._gauges_registered = False
+
+    def observe_queue(self, queue: "AsyncWorkQueue", is_running: Callable[[], bool]) -> None:
+        if self.metrics_enabled and not self._gauges_registered:
+            register_nonstream_saturation_gauges(queue, is_running=is_running)
+            self._gauges_registered = True
+
+    def measure_request(self) -> AbstractContextManager[None]:
+        """Count and time the request including admission."""
+        return request_metrics() if self.metrics_enabled else nullcontext()
+
+    @contextmanager
+    def execution(self, *, streaming: bool = False) -> Generator[TracedRequest, None, None]:
+        """Assign a request ID and open the span where the admitted work runs."""
+        active = stream_active_metric() if streaming and self.metrics_enabled else nullcontext()
+        with active, traced_request(self.tracer) as request:
+            yield request
+
+    def rejected(self, *, streaming: bool) -> None:
+        if self.metrics_enabled:
+            if streaming:
+                record_stream_rejected()
+            else:
+                record_nonstream_rejected()
+
+    def blocked(self, direction: RailDirection) -> None:
+        if self.metrics_enabled:
+            record_request_blocked(direction)
+
+    def stream_failed(self, request: TracedRequest, exc: Exception) -> None:
+        """Report the producer exception before it becomes a stream chunk."""
+        record_span_error(request.span, exc)
+        if self.metrics_enabled:
+            record_request_error(exc)
+
+    def speculation_finished(self, request: TracedRequest, *, input_first: bool, blocked: bool) -> None:
+        input_rails = GuardrailsAttributes.SPECULATIVE_FIRST_COMPLETED_INPUT_RAILS
+        first = input_rails if input_first else GuardrailsAttributes.SPECULATIVE_FIRST_COMPLETED_GENERATION
+        if blocked:
+            self.blocked(RailDirection.INPUT)
+        set_speculative_span_attrs(request.span, first, input_rails if blocked else "none")
 
 
 def _cleanup_request_id(token) -> None:

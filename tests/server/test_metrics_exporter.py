@@ -541,7 +541,7 @@ class TestIORailsEndToEnd:
         gate = asyncio.Event()
         arrived = asyncio.Event()
 
-        async def _blocked_generate(messages, req_id, request_span=None, **kwargs):
+        async def _blocked_generate(messages, request, **kwargs):
             """Stand-in pipeline that signals arrival, then parks until the test releases the gate.
 
             The queue worker increments its busy count before it awaits this

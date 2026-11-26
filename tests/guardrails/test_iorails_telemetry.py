@@ -112,7 +112,7 @@ def _gated_generate(gate: asyncio.Event):
     ``gate.wait()`` and returns a fixed response.  Used by tests that
     observe queue / worker state while a request is mid-pipeline."""
 
-    async def _gen(messages, req_id, request_span=None, **kwargs):
+    async def _gen(messages, request, **kwargs):
         await gate.wait()
         return {"role": "assistant", "content": "done"}
 
@@ -953,11 +953,8 @@ class TestStreamAsyncSpanHierarchy:
         active OTEL span (e.g. a FastAPI/gRPC service span), a streaming
         failure must NOT mark that ambient span ERROR.
 
-        Without the ``self._tracing_enabled`` guard in ``_generation_task``,
-        ``trace.get_current_span()`` returns the caller's ambient span
-        (captured by ``asyncio.create_task``'s context snapshot), and the
-        error from the swallowed stream exception would silently corrupt
-        unrelated traces in production.
+        The producer inherits the host's context. It must report its error on
+        the explicit IORails request, whose span is absent when tracing is off.
         """
         with patch.dict("os.environ", {"NVIDIA_API_KEY": "test-key"}):
             # Tracing NOT enabled in the IORails config.
@@ -1003,7 +1000,7 @@ class TestOtelNotInstalled:
                 result = await iorails.generate_async(messages=[{"role": "user", "content": "hi"}])
 
                 assert result == {"role": "assistant", "content": "Hello"}
-                assert iorails._tracing_enabled is False
+                assert iorails._telemetry.tracer is None
                 assert len(exporter.get_finished_spans()) == 0
 
 
@@ -1491,13 +1488,8 @@ class TestStreamAsyncRequestMetrics:
         assert points["guardrails.requests.blocked"][0].attributes["rail.type"] == "Output"
 
     @pytest.mark.asyncio
-    async def test_no_metrics_on_stream_output_block_when_tracing_disabled(self, metric_reader):
-        """Regression guard for the ``self._tracing_enabled`` gate on the
-        output-rail streaming block path: when tracing is disabled, no
-        metrics emit even though the block still happens.  Catches any
-        future removal of the gate on this emit site — the exact class of
-        bug the P1 review flagged on the other streaming path.
-        """
+    async def test_no_metrics_on_stream_output_block_when_metrics_disabled(self, metric_reader):
+        """An output rail can block a stream while metrics are disabled."""
         cfg = copy.deepcopy(NEMOGUARDS_CONFIG)
         cfg["rails"]["output"]["streaming"] = {
             "enabled": True,
@@ -1723,14 +1715,14 @@ class TestNonstreamStateGauges:
             iorails = IORails(RailsConfig.from_content(config=_make_metrics_only_config()))
 
         await iorails.start()
-        assert iorails._gauges_registered is True
+        assert iorails._telemetry._gauges_registered is True
         await iorails.stop()
 
         # Restart — must NOT re-register (flag still True) but must resume
         # reporting because ``self._running`` flips back to True.
         await iorails.start()
         try:
-            assert iorails._gauges_registered is True
+            assert iorails._telemetry._gauges_registered is True
             resumed = collect_metric_points(metric_reader)
             assert resumed["guardrails.nonstream.queued"][0].value == 0
             assert resumed["guardrails.nonstream.active"][0].value == 0
