@@ -201,6 +201,12 @@ class TestToolResultRailAction:
         assert [v.violation_type for v in violations_in(result)] == [ToolViolationType.NAME_MISMATCH]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_id", ["", None, 5, ["malformed"]])
+    async def test_matching_invalid_ids_do_not_link_a_result(self, call_id):
+        outcome = await ToolResultRailAction().run([_result(call_id)], [_prior_call(call_id, "lookup")])
+        assert [v.violation_type for v in violations_in(outcome)] == [ToolViolationType.MISSING_CALL_ID]
+
+    @pytest.mark.asyncio
     async def test_results_without_call_ids_are_each_missing_not_duplicates(self):
         """Two results with no call_id each report ``missing_call_id``; neither counts as a duplicate."""
         results = [_result(None, message_index=2), _result(None, message_index=3)]

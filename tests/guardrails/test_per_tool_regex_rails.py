@@ -525,20 +525,21 @@ class TestAreToolResultsSafe:
         )
 
     @pytest.mark.asyncio
-    async def test_non_string_call_id_still_gives_a_structured_block(self):
-        """A result linked by a non-string call id is blocked by its per-tool rail with a violation, not an exception."""
+    @pytest.mark.parametrize("call_id", ["", None, 5, ["malformed"]])
+    async def test_invalid_call_id_cannot_select_a_per_tool_policy(self, call_id):
+        """Matching malformed IDs cannot establish the tool's identity for dispatch."""
         manager = _build_manager(
             per_tool_result_flows={"run_sql": ["regex check tool result"]},
             regex_detection=RUN_SQL_RESULT_PATTERN_CONFIG,
         )
         messages = _tool_result_messages("ssn: 123-45-6789")
-        messages[1]["tool_calls"][0]["id"] = 5
-        messages[2]["tool_call_id"] = 5
+        messages[1]["tool_calls"][0]["id"] = call_id
+        messages[2]["tool_call_id"] = call_id
 
         result = await manager.are_tool_results_safe(messages)
 
         assert [(v.violation_type, v.tool_call_id, v.index) for v in result.tool_violations] == [
-            (ToolViolationType.PER_TOOL_RAIL, None, 2)
+            (ToolViolationType.UNLINKABLE_RESULT, None, 2)
         ]
 
     @pytest.mark.asyncio
@@ -568,46 +569,12 @@ class TestAreToolResultsSafe:
         assert result.is_safe
 
 
-class TestResolveToolCallForResult:
-    def test_returns_none_for_ambiguous_call_id(self):
-        """Zero or multiple matching calls: resolves to None rather than guessing."""
-        exchange = ToolExchange(calls=[], results=[])
-        tool_result = ToolResult(call_id="call_unknown", name=None, content="hi")
-
-        assert RailsManager._resolve_tool_call_for_result(exchange, tool_result) is None
-
-    def test_ignores_supplied_name_when_call_id_has_no_match(self):
-        """An unresolved call_id resolves to None, even with a name supplied.
-
-        The supplied name is never trusted on its own: without a verified call_id match,
-        there is nothing to corroborate it against, so it cannot select a policy.
-        """
-        exchange = ToolExchange(calls=[], results=[])
-        tool_result = ToolResult(call_id="call_unknown", name="run_sql", content="hi")
-
-        assert RailsManager._resolve_tool_call_for_result(exchange, tool_result) is None
-
-    def test_returns_matching_call_by_id(self):
-        """A unique call_id match resolves to that ToolCall."""
-        call = _sql_call("SELECT 1")
-        exchange = ToolExchange(calls=[call], results=[])
-        tool_result = ToolResult(call_id=call.id, name="run_sql", content="hi")
-
-        assert RailsManager._resolve_tool_call_for_result(exchange, tool_result) is call
-
-    def test_returns_matching_call_by_id_despite_conflicting_name(self):
-        """A conflicting supplied name does not change the call_id-resolved match.
-
-        The supplied name is never trusted for selection, so it is not even compared
-        against the resolved call's own name here; see
-        test_conflicting_supplied_name_does_not_override_call_id for the end-to-end
-        behavior this enables.
-        """
-        call = _sql_call("SELECT 1")
-        exchange = ToolExchange(calls=[call], results=[])
-        tool_result = ToolResult(call_id=call.id, name="list_tables", content="hi")
-
-        assert RailsManager._resolve_tool_call_for_result(exchange, tool_result) is call
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_result_links_to_one_prior_call_by_id_regardless_of_supplied_name(count):
+    call = _sql_call("SELECT 1")
+    result = ToolResult(call_id=call.id, name="list_tables", content="hi")
+    exchange = ToolExchange(calls=[call] * count, results=[result])
+    assert list(exchange.linked_results()) == [(result, call if count == 1 else None)]
 
 
 class TestIORailsWiring:

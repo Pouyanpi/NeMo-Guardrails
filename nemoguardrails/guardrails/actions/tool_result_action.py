@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, List
 from nemoguardrails.actions.rail_outcome import RailOutcome
 from nemoguardrails.guardrails.guardrails_types import quoted_identity
 from nemoguardrails.guardrails.tool_rail_action import ToolRailAction, violations_outcome
+from nemoguardrails.guardrails.tool_schema import ToolCallIndex
 from nemoguardrails.rails.llm.options import ToolViolation, ToolViolationType
 
 if TYPE_CHECKING:
@@ -87,23 +88,13 @@ class ToolResultRailAction(ToolRailAction):
 
     def _validate(self, tool_results: List["ToolResult"], prior_calls: List["ToolCall"]) -> RailOutcome:
         """Check call_id linkage, name consistency and content shape, reporting every result that fails."""
-        prior_violations = self._duplicate_prior_call_violations(prior_calls)
-        if prior_violations:
-            # No result can be linked to an ambiguous call, so checking them would only add noise.
-            return violations_outcome(prior_violations)
-        calls_by_id = {call.id: call for call in prior_calls if call.id}
-        return violations_outcome(self._result_violations(tool_results, calls_by_id))
+        calls = ToolCallIndex(prior_calls)
+        if calls.duplicate_ids:
+            return violations_outcome(self._duplicate_prior_call_violations(calls.duplicate_ids))
+        return violations_outcome(self._result_violations(tool_results, calls))
 
-    def _duplicate_prior_call_violations(self, prior_calls: List["ToolCall"]) -> list[ToolViolation]:
-        """One violation per call id that several prior calls share, in first-seen order."""
-        seen: set[str] = set()
-        duplicated: list[str] = []
-        for call in prior_calls:
-            if not call.id:
-                continue
-            if call.id in seen and call.id not in duplicated:
-                duplicated.append(call.id)
-            seen.add(call.id)
+    def _duplicate_prior_call_violations(self, duplicate_ids: tuple[str, ...]) -> list[ToolViolation]:
+        """Ambiguous prior IDs take precedence over individual result checks."""
         return [
             ToolViolation(
                 kind="tool_result",
@@ -111,31 +102,29 @@ class ToolResultRailAction(ToolRailAction):
                 reason=f"duplicate prior tool call id '{quoted_identity(call_id)}' makes tool-result linkage ambiguous",
                 tool_call_id=call_id,
             )
-            for call_id in duplicated
+            for call_id in duplicate_ids
         ]
 
-    def _result_violations(
-        self, tool_results: List["ToolResult"], calls_by_id: "dict[str, ToolCall]"
-    ) -> list[ToolViolation]:
+    def _result_violations(self, tool_results: List["ToolResult"], calls: ToolCallIndex) -> list[ToolViolation]:
         """The first check each result fails, in result order."""
         violations: list[ToolViolation] = []
         seen_ids: set[str] = set()
         for result in tool_results:
-            violation = self._first_failed_check(result, calls_by_id, seen_ids)
+            violation = self._first_failed_check(result, calls, seen_ids)
             if violation is not None:
                 violations.append(violation)
-            if result.call_id:
+            if isinstance(result.call_id, str) and result.call_id:
                 seen_ids.add(result.call_id)
         return violations
 
     def _first_failed_check(
-        self, result: "ToolResult", calls_by_id: "dict[str, ToolCall]", seen_ids: set[str]
+        self, result: "ToolResult", calls: ToolCallIndex, seen_ids: set[str]
     ) -> "ToolViolation | None":
         """The first check *result* fails: its call_id, a duplicate, linkage, name, then content."""
         call_id = result.call_id
-        if not call_id:
+        if not isinstance(call_id, str) or not call_id:
             return _result_violation(result, ToolViolationType.MISSING_CALL_ID, "tool result is missing a call_id")
-        prior = calls_by_id.get(call_id)
+        prior = calls.resolve(result)
         quoted_call_id = quoted_identity(call_id)
         if call_id in seen_ids:
             return _result_violation(

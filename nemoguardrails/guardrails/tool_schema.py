@@ -34,7 +34,7 @@ import functools
 import json
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, Callable, NamedTuple
 
@@ -142,11 +142,36 @@ class ToolResult:
         }
 
 
+class ToolCallIndex:
+    """Resolve results only by unique, nonempty call IDs within one assistant turn."""
+
+    def __init__(self, calls: Iterable[ToolCall]) -> None:
+        self._calls: dict[str, ToolCall | None] = {}
+        duplicates: dict[str, None] = {}
+        for call in calls:
+            if not isinstance(call.id, str) or not call.id:
+                continue
+            if call.id in self._calls:
+                duplicates[call.id] = None
+                self._calls[call.id] = None
+            else:
+                self._calls[call.id] = call
+        self.duplicate_ids = tuple(duplicates)
+
+    def resolve(self, result: ToolResult) -> ToolCall | None:
+        return self._calls.get(result.call_id) if isinstance(result.call_id, str) else None
+
+
 class ToolExchange(NamedTuple):
     """One assistant turn's tool calls paired with the tool results that answer them."""
 
     calls: list[ToolCall]
     results: list[ToolResult]
+
+    def linked_results(self) -> Iterator[tuple[ToolResult, ToolCall | None]]:
+        calls = ToolCallIndex(self.calls)
+        for result in self.results:
+            yield result, calls.resolve(result)
 
 
 class ToolCallExtractionError(ValueError):

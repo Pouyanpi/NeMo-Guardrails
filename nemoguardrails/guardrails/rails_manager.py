@@ -731,10 +731,9 @@ class RailsManager:
             # that may tolerate an orphan/unresolved result.
             return global_result
 
-        result_items = [(exchange, tool_result) for exchange in exchanges for tool_result in exchange.results]
+        result_items = (item for exchange in exchanges for item in exchange.linked_results())
         checks: list[_PerToolCheck] = []
-        for index, (exchange, tool_result) in enumerate(result_items):
-            matched_call = self._resolve_tool_call_for_result(exchange, tool_result)
+        for index, (tool_result, matched_call) in enumerate(result_items):
             if matched_call is None:
                 # Fail closed: a per-tool policy is enabled but this result's identity is
                 # unverifiable, so which policy applies can't be known.
@@ -815,20 +814,6 @@ class RailsManager:
             return []
         requested = {_get_flow_name(name) or name for name in enabled}
         return [flow for flow in configured if (_get_flow_name(flow) or flow) in requested]
-
-    @staticmethod
-    def _resolve_tool_call_for_result(exchange: ToolExchange, tool_result: ToolResult) -> Optional[ToolCall]:
-        """The prior call a result belongs to, resolved by call id, or None if unresolvable.
-
-        ``tool_result.name`` is caller-supplied and untrusted for policy selection: a client
-        could claim a different (or no) tool to dodge that tool's configured checks. Only a
-        call id that resolves to exactly one prior call identifies the tool; an unresolved
-        or ambiguous call id resolves to None, never to the supplied name.
-        """
-        matching_calls = [call for call in exchange.calls if call.id == tool_result.call_id]
-        if len(matching_calls) == 1:
-            return matching_calls[0]
-        return None
 
     async def _run_rail(
         self,
