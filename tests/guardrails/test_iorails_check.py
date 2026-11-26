@@ -253,6 +253,15 @@ class TestCheckAsyncAutoDetect:
         assert result.content == ""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("empty", ["", None])
+    async def test_check_reads_the_same_user_turn_as_generation(self, iorails, empty):
+        _mock_rails(iorails)
+        messages = [{"role": "user", "content": "turn being checked"}, {"role": "user", "content": empty}]
+        result = await iorails.check_async(messages)
+        assert result.content == "turn being checked"
+        iorails.rails_manager.is_input_safe.assert_awaited_once_with(messages)
+
+    @pytest.mark.asyncio
     async def test_user_empty_content_passes(self, iorails):
         """A user message with empty content returns PASSED without running input rails, instead of raising."""
         _mock_rails(iorails)

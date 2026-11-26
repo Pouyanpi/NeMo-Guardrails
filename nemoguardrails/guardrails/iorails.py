@@ -58,6 +58,7 @@ from nemoguardrails.guardrails.guardrails_types import (
     current_user_turn_index,
     display_reason,
     get_request_id,
+    last_user_content,
     rewrite_user_message,
     serialize_prompt,
     truncate,
@@ -1652,11 +1653,12 @@ class IORails(BaseGuardrails):
         # output rails in play the answer is the response, and an input rewrite is internal to the
         # check. Matches how LLMRails decides what ``check`` reports.
         reports_output = _reports_assistant_content(rails_to_run)
+        user_content = last_user_content(messages)
         if reports_output:
             pass_content = _get_last_content_by_role(messages, "assistant")
             conversation.reported_direction = RailDirection.OUTPUT
         else:
-            pass_content = _get_last_content_by_role(messages, "user")
+            pass_content = user_content if isinstance(user_content, str) else ""
             conversation.reported_direction = RailDirection.INPUT
         original_content = pass_content
 
@@ -1666,10 +1668,9 @@ class IORails(BaseGuardrails):
                 return blocked
 
         if "input" in rails_to_run:
-            user_content = _get_last_content_by_role(messages, "user")
             # Skip when there is no user content: the content-safety action requires
             # user_input and would otherwise raise, surfacing a false BLOCK.
-            if user_content:
+            if isinstance(user_content, str) and user_content:
                 log.info("[%s] Running input rails", req_id)
                 input_result = await self.rails_manager.is_input_safe(messages)
                 conversation.record_masks(RailDirection.INPUT, pending=input_result.rewrite_pending)
