@@ -25,10 +25,10 @@ import json
 import logging
 import time
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, ParamSpec, TypeVar, Union
 
 from nemoguardrails.actions.rail_outcome import TransformTarget
 from nemoguardrails.base_guardrails import BaseGuardrails
@@ -112,6 +112,9 @@ from nemoguardrails.types import LLMModel, LLMResponse, LLMResponseChunk, ToolCa
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
+
+_Params = ParamSpec("_Params")
+_Result = TypeVar("_Result")
 
 log = logging.getLogger(__name__)
 
@@ -1106,11 +1109,21 @@ class IORails(BaseGuardrails):
         ``nonstream.rejections`` — honest dual-signal reporting.
         """
         messages = self._convert_to_messages(prompt, messages)
+        return await self._submit_request(self._run_generate, messages, options=options, **kwargs)
+
+    def _record_block(self, direction: RailDirection) -> None:
+        if self._metrics_enabled:
+            record_request_blocked(direction)
+
+    async def _submit_request(
+        self, operation: Callable[_Params, Awaitable[_Result]], /, *args: _Params.args, **kwargs: _Params.kwargs
+    ) -> _Result:
+        """Count queue wait and execution time after startup for a non-streaming request."""
         await self.start()
         metrics_ctx = request_metrics() if self._metrics_enabled else nullcontext()
         with metrics_ctx:
             try:
-                return await self._generate_async_queue.submit(self._run_generate, messages, options=options, **kwargs)
+                return await self._generate_async_queue.submit(operation, *args, **kwargs)
             except asyncio.QueueFull as e:
                 if self._metrics_enabled:
                     record_nonstream_rejected()
@@ -1128,7 +1141,7 @@ class IORails(BaseGuardrails):
         ``traced_request`` so each request gets its own span + request ID,
         then delegates to ``_do_generate`` for the actual input rails →
         LLM → output rails flow.  Metrics are emitted at the outer
-        lifecycle scope by ``generate_async``, not here.
+        lifecycle scope by ``_submit_request``.
         """
         tracer = self._tracer if self._tracing_enabled else None
         # A generation's messages carry no response to mask, only the user turn.
@@ -1224,8 +1237,7 @@ class IORails(BaseGuardrails):
         records.extend(tool_result.records)
         if not tool_result.is_safe:
             log.info("[%s] Tool result blocked: %s", req_id, display_reason(tool_result))
-            if self._metrics_enabled:
-                record_request_blocked(RailDirection.INPUT)
+            self._record_block(RailDirection.INPUT)
             return _blocked_return(tool_result)
 
         if self._speculative_generation:
@@ -1266,8 +1278,7 @@ class IORails(BaseGuardrails):
             records.extend(tool_call.records)
             if not tool_call.is_safe:
                 log.info("[%s] Tool call blocked: %s", req_id, display_reason(tool_call))
-                if self._metrics_enabled:
-                    record_request_blocked(RailDirection.OUTPUT)
+                self._record_block(RailDirection.OUTPUT)
                 return _blocked_return(tool_call)
 
         # Output rails check the final answer, not reasoning traces.
@@ -1282,8 +1293,7 @@ class IORails(BaseGuardrails):
             records.extend(output_result.records)
             if not output_result.is_safe:
                 log.info("[%s] Output blocked: %s", req_id, display_reason(output_result))
-                if self._metrics_enabled:
-                    record_request_blocked(RailDirection.OUTPUT)
+                self._record_block(RailDirection.OUTPUT)
                 return _blocked_return(output_result)
             # The model read a turn the input mask never decided on, so its response may repeat it.
             if conversation is not None and (turn.input_rewrite_pending or output_result.rewrite_pending):
@@ -1339,8 +1349,7 @@ class IORails(BaseGuardrails):
             records_out.extend(input_result.records)
         if not input_result.is_safe:
             log.info("[%s] Input blocked: %s", req_id, display_reason(input_result))
-            if self._metrics_enabled:
-                record_request_blocked(RailDirection.INPUT)
+            self._record_block(RailDirection.INPUT)
             rewritten_messages = _apply_input_rewrite_before_block(messages, input_result)
             return _GeneratedTurn(
                 response=None,
@@ -1459,8 +1468,7 @@ class IORails(BaseGuardrails):
                     _record_generation(gen_result)
                 elif isinstance(gen_result, BaseException) and not isinstance(gen_result, asyncio.CancelledError):
                     log.warning("[%s] LLM generation error suppressed: %s", req_id, gen_result)
-                if self._metrics_enabled:
-                    record_request_blocked(RailDirection.INPUT)
+                self._record_block(RailDirection.INPUT)
                 set_speculative_span_attrs(
                     request_span, first_completed, GuardrailsAttributes.SPECULATIVE_FIRST_COMPLETED_INPUT_RAILS
                 )
@@ -1485,8 +1493,7 @@ class IORails(BaseGuardrails):
             if not input_result.is_safe:
                 log.info("[%s] Input blocked (speculative, gen-first): %s", req_id, display_reason(input_result))
                 _record_generation(timed)
-                if self._metrics_enabled:
-                    record_request_blocked(RailDirection.INPUT)
+                self._record_block(RailDirection.INPUT)
                 set_speculative_span_attrs(
                     request_span, first_completed, GuardrailsAttributes.SPECULATIVE_FIRST_COMPLETED_INPUT_RAILS
                 )
@@ -1578,17 +1585,7 @@ class IORails(BaseGuardrails):
         _reject_unreadable_tools(tools)
         if rail_types is not None:
             self._validate_requested_rail_types(rail_types)
-        await self.start()
-        metrics_ctx = request_metrics() if self._metrics_enabled else nullcontext()
-        with metrics_ctx:
-            try:
-                return await self._generate_async_queue.submit(self._run_check, messages, rail_types, tools)
-            except asyncio.QueueFull as e:
-                if self._metrics_enabled:
-                    record_nonstream_rejected()
-                # Same message, more specific type: the server needs to tell
-                # this apart from a full streaming semaphore.
-                raise NonStreamingWorkQueueFullError(*e.args) from e
+        return await self._submit_request(self._run_check, messages, rail_types, tools)
 
     async def _run_check(
         self, messages: LLMMessages, rail_types: Optional[list[RailType]], tools: Optional[list[dict]]
@@ -1675,8 +1672,7 @@ class IORails(BaseGuardrails):
                 conversation.record_masks(RailDirection.INPUT, pending=input_result.rewrite_pending)
                 if not input_result.is_safe:
                     log.info("[%s] Input blocked: %s", req_id, display_reason(input_result))
-                    if self._metrics_enabled:
-                        record_request_blocked(RailDirection.INPUT)
+                    self._record_block(RailDirection.INPUT)
                     conversation.messages = _apply_input_rewrite_before_block(messages, input_result)
                     return _blocked_check_result(input_result)
                 rewritten = _rewritten_user_message(input_result)
@@ -1704,8 +1700,7 @@ class IORails(BaseGuardrails):
                 conversation.record_masks(RailDirection.OUTPUT, pending=output_result.rewrite_pending)
                 if not output_result.is_safe:
                     log.info("[%s] Output blocked: %s", req_id, display_reason(output_result))
-                    if self._metrics_enabled:
-                        record_request_blocked(RailDirection.OUTPUT)
+                    self._record_block(RailDirection.OUTPUT)
                     conversation.messages = _apply_output_rewrite_before_block(messages, output_result)
                     return _blocked_check_result(output_result)
                 rewritten = _rewritten_bot_message(output_result)
@@ -1747,8 +1742,7 @@ class IORails(BaseGuardrails):
         if result.is_safe:
             return None
         log.info("[%s] Tool results blocked: %s", req_id, display_reason(result))
-        if self._metrics_enabled:
-            record_request_blocked(RailDirection.INPUT)
+        self._record_block(RailDirection.INPUT)
         return _blocked_check_result(result)
 
     async def _check_latest_tool_calls(
@@ -1761,8 +1755,7 @@ class IORails(BaseGuardrails):
         if result.is_safe:
             return None
         log.info("[%s] Tool calls blocked: %s", req_id, display_reason(result))
-        if self._metrics_enabled:
-            record_request_blocked(RailDirection.OUTPUT)
+        self._record_block(RailDirection.OUTPUT)
         return _blocked_check_result(result)
 
     def _validate_streaming_with_output_rails(self) -> None:
@@ -1865,8 +1858,7 @@ class IORails(BaseGuardrails):
                 tool_result = await self.rails_manager.are_tool_results_safe(messages, enabled=tool_result_enabled)
                 if not tool_result.is_safe:
                     log.info("[%s] Tool result blocked: %s", req_id, display_reason(tool_result))
-                    if self._metrics_enabled:
-                        record_request_blocked(RailDirection.INPUT)
+                    self._record_block(RailDirection.INPUT)
                     await streaming_handler.push_chunk(
                         self._guardrails_violation_payload(
                             f"Blocked by tool result rails: {client_reason(tool_result)}", "tool_result_rails"
@@ -1880,8 +1872,7 @@ class IORails(BaseGuardrails):
                 input_result = await self.rails_manager.is_input_safe(messages, enabled=input_enabled)
                 if not input_result.is_safe:
                     log.info("[%s] Input blocked: %s", req_id, display_reason(input_result))
-                    if self._metrics_enabled:
-                        record_request_blocked(RailDirection.INPUT)
+                    self._record_block(RailDirection.INPUT)
                     # The request span records ``conversation`` once the stream ends, so a mask applied
                     # ahead of the block has to reach it before the caller can see the stream close.
                     messages = _apply_input_rewrite_before_block(messages, input_result)
@@ -2074,8 +2065,7 @@ class IORails(BaseGuardrails):
                                                 req_id,
                                                 display_reason(tool_call),
                                             )
-                                            if self._metrics_enabled:
-                                                record_request_blocked(RailDirection.OUTPUT)
+                                            self._record_block(RailDirection.OUTPUT)
                                             violation = self._guardrails_violation_payload(
                                                 f"Blocked by tool call rails: {client_reason(tool_call)}",
                                                 "tool_call_rails",
@@ -2179,8 +2169,7 @@ class IORails(BaseGuardrails):
             )
             if not output_result.is_safe:
                 log.info("[%s] Output blocked: %s", req_id, display_reason(output_result))
-                if self._metrics_enabled:
-                    record_request_blocked(RailDirection.OUTPUT)
+                self._record_block(RailDirection.OUTPUT)
                 violation = self._guardrails_violation_payload(
                     f"Blocked by output rails: {client_reason(output_result)}", "output_rails"
                 )
