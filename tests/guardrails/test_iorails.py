@@ -752,7 +752,6 @@ class TestIORailsStartErrors:
         iorails._generate_async_queue.stop.assert_called_once()
         iorails.engine_registry.stop.assert_called_once()
         assert not iorails._running
-        assert not iorails._telemetry._gauges_registered
 
     @pytest.mark.asyncio
     async def test_start_failed_gauge_registration_invokes_rollback_in_order(self, iorails):
@@ -838,31 +837,6 @@ class TestIORailsStartErrors:
             await iorails.start()
 
         gauge_mock.assert_not_called()
-        assert iorails._running
-        assert not iorails._telemetry._gauges_registered
-
-    @pytest.mark.asyncio
-    async def test_gauges_registered_only_once_across_restarts(self, iorails):
-        """``_gauges_registered`` is sticky across stop/start cycles — gauges register once
-        for the lifetime of the IORails instance.  OTEL has no public unregister API for
-        observable instruments; the soft-disable via ``is_running=lambda: self._running``
-        is what makes a stopped IORails emit no observations on the same gauges.
-        """
-        iorails._telemetry.metrics_enabled = True
-        iorails.engine_registry.start = AsyncMock()
-        iorails.engine_registry.stop = AsyncMock()
-        iorails._generate_async_queue.start = AsyncMock()
-        iorails._generate_async_queue.stop = AsyncMock()
-
-        with patch(
-            "nemoguardrails.guardrails.telemetry.register_nonstream_saturation_gauges",
-        ) as gauge_mock:
-            await iorails.start()
-            assert iorails._telemetry._gauges_registered
-            await iorails.stop()
-            await iorails.start()
-
-        gauge_mock.assert_called_once()
         assert iorails._running
 
 

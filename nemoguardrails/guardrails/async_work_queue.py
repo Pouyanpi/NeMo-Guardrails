@@ -53,6 +53,10 @@ class AsyncWorkQueue(Generic[T]):
         self._busy_count = 0
         self._running = False
 
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
     def num_busy_workers(self) -> int:
         """Returns the number of workers currently executing a task."""
         return self._busy_count

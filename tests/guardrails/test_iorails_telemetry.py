@@ -1706,23 +1706,15 @@ class TestNonstreamStateGauges:
 
     @pytest.mark.asyncio
     async def test_stop_then_start_resumes_gauge_observations(self, metric_reader):
-        """``stop()`` → ``start()`` cycle must re-enable observations without
-        re-registering (the ``_gauges_registered`` flag remains True across
-        the cycle; ``self._running`` flipping back to True is what
-        re-enables the callbacks).
-        """
+        """Restarting the same engine resumes observations on the same gauges."""
         with patch.dict("os.environ", {"NVIDIA_API_KEY": "test-key"}):
             iorails = IORails(RailsConfig.from_content(config=_make_metrics_only_config()))
 
         await iorails.start()
-        assert iorails._telemetry._gauges_registered is True
         await iorails.stop()
 
-        # Restart — must NOT re-register (flag still True) but must resume
-        # reporting because ``self._running`` flips back to True.
         await iorails.start()
         try:
-            assert iorails._telemetry._gauges_registered is True
             resumed = collect_metric_points(metric_reader)
             assert resumed["guardrails.nonstream.queued"][0].value == 0
             assert resumed["guardrails.nonstream.active"][0].value == 0

@@ -944,7 +944,7 @@ class IORails(BaseGuardrails):
             await self.engine_registry.start()
             self._owned_components.add("queue")
             await self._generate_async_queue.start()
-            self._telemetry.observe_queue(self._generate_async_queue, is_running=lambda: self._running)
+            self._telemetry.observe_queue(self._generate_async_queue)
         except BaseException:
             await rollback_startup(self._stop)
             raise
