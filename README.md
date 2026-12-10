@@ -49,7 +49,7 @@ Use [`check_async()`](https://docs.nvidia.com/nemo/guardrails/latest/run-guardra
 Check tool calls before execution and tool results before returning them to the model. Refer to [tool calling](https://docs.nvidia.com/nemo/guardrails/latest/configure-guardrails/guardrail-catalog/tool-calling) for setup and examples.
 Your application handles check failures and enforces the result; support for modified content depends on the engine and integration.
 
-![Application checks content through NeMo Guardrails while retaining its model and tool calls and enforcing check results.](https://raw.githubusercontent.com/NVIDIA-NeMo/Guardrails/develop/docs/_static/images/readme/check-content.png)
+![Application checks content through NeMo Guardrails while retaining its model and tool calls and enforcing check results.](https://raw.githubusercontent.com/Pouyanpi/NeMo-Guardrails/79577461bf0190c4805216555280c6c3dd102d1a/docs/_static/images/readme/check-content.png)
 
 ### Generate Responses with Guardrails
 
@@ -63,7 +63,7 @@ Your application executes tools; supported integrations can check tool calls in 
 
 With output streaming enabled, `stream_async()` releases chunks before checking them by default. Set `rails.output.streaming.stream_first: false` to check each chunk before delivery; see [output rail streaming](https://docs.nvidia.com/nemo/guardrails/latest/configure-guardrails/yaml-schema/streaming/output-rail-streaming).
 
-![The application requests guarded generation through NeMo Guardrails and executes tools itself; configured checks can use optional checking services.](https://raw.githubusercontent.com/NVIDIA-NeMo/Guardrails/develop/docs/_static/images/readme/generate-responses.png)
+![The application requests guarded generation through NeMo Guardrails and executes tools itself; configured checks can use optional checking services.](https://raw.githubusercontent.com/Pouyanpi/NeMo-Guardrails/79577461bf0190c4805216555280c6c3dd102d1a/docs/_static/images/readme/generate-responses.png)
 
 ### Apply Guardrails to Existing Model APIs
 
@@ -73,7 +73,7 @@ It preserves supported provider formats; model generation remains with your upst
 
 The gateway supports selected OpenAI Chat Completions and Responses formats; its built-in profiles do not guard tool calls or tool results. See [provider coverage and streaming requirements](https://docs.nvidia.com/nemo/guardrails/latest/run-guardrailed-inference/using-gateway/providers-and-streaming) for supported payloads and limitations.
 
-![Existing gateway system context: application-owned access controls, NeMo Guardrails Gateway, upstream inference, and optional configured checking services.](https://raw.githubusercontent.com/NVIDIA-NeMo/Guardrails/develop/docs/_static/images/readme/gateway-system-context.png)
+![Existing gateway system context: application-owned access controls, NeMo Guardrails Gateway, upstream inference, and optional configured checking services.](https://raw.githubusercontent.com/Pouyanpi/NeMo-Guardrails/79577461bf0190c4805216555280c6c3dd102d1a/docs/_static/images/readme/gateway-system-context.png)
 
 The access-controls box represents an application or ingress responsibility, not a required extra service. See the [gateway architecture](https://docs.nvidia.com/nemo/guardrails/latest/run-guardrailed-inference/using-gateway/architecture) for system boundaries and inspection details.
 
@@ -231,7 +231,7 @@ In a local benchmark with 64 concurrent requests, the Guardrails API server adde
 
 These results used non-streaming requests with input and output content-safety checks on an Apple M4 MacBook Pro (10 cores, 24 GB). Added latency excludes 5 seconds of simulated model time but includes HTTP overhead to the mock models. Actual latency depends on your workload, configuration, and model services.
 
-See the [full results and methodology](https://github.com/NVIDIA-NeMo/Guardrails/blob/develop/benchmark/README.md#published-benchmark-results) for all concurrency levels and reproduction instructions, or use the [benchmarking tools](https://github.com/NVIDIA-NeMo/Guardrails/blob/develop/benchmark/README.md) to measure your own deployment.
+See the [full results and methodology](https://github.com/Pouyanpi/NeMo-Guardrails/blob/79577461bf0190c4805216555280c6c3dd102d1a/benchmark/README.md#published-benchmark-results) for all concurrency levels and reproduction instructions, or use the [benchmarking tools](https://github.com/Pouyanpi/NeMo-Guardrails/blob/79577461bf0190c4805216555280c6c3dd102d1a/benchmark/README.md) to measure your own deployment.
 
 ## Community Usage
 
