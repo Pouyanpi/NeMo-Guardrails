@@ -1,12 +1,8 @@
 flowchart LR
-    App["Application<br/>Executes tools"]
-    Rails["NeMo Guardrails generation<br/>generate_async() / stream_async()<br/>or Guardrails API server"]
-    LLM["LLM"]
-    Tools["Tools"]
-    Services["Optional configured checking services"]
-    App <-->|"Requests and responses"| Rails
-    Rails <-->|"Model requests and responses"| LLM
-    App <-->|"Tool calls and results"| Tools
-    Rails -.->|"Selected content"| Services
-    Services -.->|"Check result"| Rails
-    style Rails fill:#f1f8e6,stroke:#76b900,stroke-width:2px
+    App("Application")
+    Rails("NeMo Guardrails<br/>generation"):::guardrails
+    Model("Model service")
+    App <-->|"Generate / stream"| Rails
+    Rails <-->|"Model API"| Model
+
+    classDef guardrails fill:#f1f8e6,stroke:#76b900,stroke-width:2px,color:#284600
