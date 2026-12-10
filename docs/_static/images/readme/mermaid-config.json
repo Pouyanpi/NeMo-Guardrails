@@ -2,7 +2,7 @@
   "theme": "base",
   "themeVariables": {
     "fontFamily": "Arial, sans-serif",
-    "fontSize": "20px",
+    "fontSize": "18px",
     "primaryColor": "#ffffff",
     "primaryTextColor": "#1f2937",
     "primaryBorderColor": "#aab8ca",
@@ -11,8 +11,7 @@
   },
   "flowchart": {
     "curve": "linear",
-    "nodeSpacing": 25,
-    "rankSpacing": 55,
-    "padding": 20
+    "nodeSpacing": 35,
+    "rankSpacing": 65
   }
 }

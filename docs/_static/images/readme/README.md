@@ -5,13 +5,9 @@ Edit the Mermaid sources and regenerate the images instead of editing the PNGs.
 
 - `check-content.mmd` and `generate-responses.mmd` adapt the integration flows
   introduced by Tim Gasser in PR #2611 to the README's integration headings.
-- `gateway-system-context.mmd` adapts the **System Context** diagram in
-  `docs/run-rails/using-gateway/architecture/index.mdx` for the README.
-  It keeps the application, gateway, and upstream roles. Access controls and
-  optional checking services remain in the linked architecture documentation.
-- All three diagrams use a compact horizontal layout with short labels.
-  The surrounding README explains tool execution, enforcement, and coverage;
-  the images show only the main integration relationship.
+- `gateway-system-context.png` is exported directly from the **System Context**
+  Mermaid block in `docs/run-rails/using-gateway/architecture/index.mdx`.
+  The export preserves the layout and labels and highlights the gateway. The architecture page remains its source of truth.
 - The original `../guardrails-check-mode.png` and `../guardrails-proxy-mode.png`
   are intentionally retained as design references. They are no longer embedded
   because their mode labels and combined API coverage do not match the README.

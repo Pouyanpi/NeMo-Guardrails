@@ -1,8 +1,13 @@
 flowchart LR
-    Checks("NeMo Guardrails<br/>checks"):::guardrails
-    App("Application<br/>Enforces results")
-    Model("Model service")
-    Checks <-->|"Content / result"| App
-    App <-->|"Model API"| Model
-
-    classDef guardrails fill:#f1f8e6,stroke:#76b900,stroke-width:2px,color:#284600
+    App["Application or agent harness<br/>Enforces check results"]
+    LLM["LLM"]
+    Tools["Tools"]
+    Checks["NeMo Guardrails checks<br/>Python SDK, Checks API, or hooks"]
+    Services["Optional configured checking services"]
+    App <-->|"Model requests and responses"| LLM
+    App <-->|"Tool calls and results"| Tools
+    App -->|"Content to check"| Checks
+    Checks -->|"Check result"| App
+    Checks -.->|"Selected content"| Services
+    Services -.->|"Check result"| Checks
+    style Checks fill:#f1f8e6,stroke:#76b900,stroke-width:2px

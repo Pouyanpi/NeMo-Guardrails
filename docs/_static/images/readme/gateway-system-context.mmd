@@ -1,8 +1,0 @@
-flowchart LR
-    App("Application")
-    Gateway("NeMo Guardrails<br/>Gateway"):::guardrails
-    Model("Model service<br/>or inference gateway")
-    App <-->|"Provider API"| Gateway
-    Gateway <-->|"Provider API"| Model
-
-    classDef guardrails fill:#f1f8e6,stroke:#76b900,stroke-width:2px,color:#284600
