@@ -21,6 +21,8 @@ function parse(source) {
       nodes[match[1]] = match[2];
     } else if ((match = line.match(/^(\w+)\s+(<-->|-->|-\.->)\|"(.*)"\|\s+(\w+)$/))) {
       edges.push({ from: match[1], arrow: match[2], text: match[3], to: match[4] });
+    } else if ((match = line.match(/^(\w+)\s+(<-->|<-\.->)\s+(\w+)$/))) {
+      edges.push({ from: match[1], arrow: match[2], text: '', to: match[3] });
     } else {
       assert(/^(flowchart |style )/.test(line), `Unsupported Mermaid statement: ${line}`);
     }
@@ -63,7 +65,7 @@ for (const [name, layout] of Object.entries(layouts)) {
     assert(index >= 0, `${name}: connection missing from source`);
     const [original] = remaining.splice(index, 1);
     const path = edge.points.map(([x, y], i) => `${i ? 'L' : 'M'}${x},${y}`).join(' ');
-    return `<path d="${path}" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"${original.arrow === '<-->' ? ' marker-start="url(#arrow)"' : ''}${original.arrow === '-.->' ? ' stroke-dasharray="5 5"' : ''}/>` + label(original.text, edge.label.x, edge.label.y, edge.label.width, 20, true);
+    return `<path d="${path}" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"${original.arrow.startsWith('<') ? ' marker-start="url(#arrow)"' : ''}${original.arrow.includes('.') ? ' stroke-dasharray="5 5"' : ''}/>` + (original.text ? label(original.text, edge.label.x, edge.label.y, edge.label.width, 20, true) : '');
   }).join('');
   assert.equal(remaining.length, 0, `${name}: omitted connections`);
   const nodes = Object.entries(layout.nodes).map(([id, box]) => {

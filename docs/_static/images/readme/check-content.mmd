@@ -1,13 +1,14 @@
 flowchart LR
-    App["Application or agent harness<br/>Enforces check results"]
+    User["User"]
+    User <--> App
+    App["Application or agent harness<br/>Application enforces verdicts"]
     LLM["LLM"]
-    Tools["Tools"]
-    Checks["NeMo Guardrails checks<br/>Python SDK, Checks API, or hooks"]
-    Services["Optional configured checking services"]
+    Tools["Tools<br/>MCP · APIs · shell · SQL"]
+    Checks["NeMo Guardrails<br/>Python SDK: check_async()"]
+    Services["Guardrail models / services (optional)"]
     App <-->|"Model requests and responses"| LLM
     App <-->|"Tool calls and results"| Tools
-    App -->|"Content to check"| Checks
-    Checks -->|"Check result"| App
-    Checks -.->|"Selected content"| Services
-    Services -.->|"Check result"| Checks
+    App -->|"Content to check<br/>Guardrails server: POST /v1/checks<br/>Hooks server: POST /v1/hooks/*"| Checks
+    Checks -->|"Verdict"| App
+    Checks <-.-> Services
     style Checks fill:#f1f8e6,stroke:#76b900,stroke-width:2px
