@@ -529,6 +529,8 @@ class TestLifecycle:
 
         # Not all tasks should have completed since we stopped early
         assert len(completed) < 10
+        assert all(task.cancelled() for task in tasks)
+        assert queue.num_pending() == 0
 
     @pytest.mark.asyncio
     async def test_lazy_initialization_on_first_submit(self):
@@ -1006,3 +1008,62 @@ class TestWorkerErrorHandling:
                 assert "RuntimeError" in call_args[0][0]
 
                 await queue.stop()
+
+
+@pytest.mark.asyncio
+async def test_callback_cancellation_keeps_worker_available():
+    queue = AsyncWorkQueue("test", 1, 1)
+
+    async def cancelled():
+        raise asyncio.CancelledError
+
+    async with queue:
+        submission = asyncio.create_task(queue.submit(cancelled))
+        done, _ = await asyncio.wait([submission], timeout=1)
+        assert submission in done and submission.cancelled()
+        assert await asyncio.wait_for(queue.submit(asyncio.sleep, 0, "next"), 1) == "next"
+
+
+@pytest.mark.asyncio
+async def test_force_stop_settles_work_waiting_for_admission():
+    queue = AsyncWorkQueue("test", 1, 1)
+    started = asyncio.Event()
+
+    async def block():
+        started.set()
+        await asyncio.Event().wait()
+
+    running = asyncio.create_task(queue.submit(block))
+    await started.wait()
+    pending = asyncio.create_task(queue.submit(block))
+    waiting = asyncio.create_task(queue.submit(block))
+    await asyncio.sleep(0)
+    await queue.stop(wait_for_completion=False)
+
+    tasks = [running, pending, waiting]
+    done, _ = await asyncio.wait(tasks, timeout=1)
+    assert len(done) == len(tasks) and all(task.cancelled() for task in tasks)
+    async with queue:
+        assert await asyncio.wait_for(queue.submit(asyncio.sleep, 0, "next"), 1) == "next"
+
+
+@pytest.mark.asyncio
+async def test_cancelling_running_submission_releases_its_worker():
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def block():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    async with AsyncWorkQueue("test", 1, 1) as queue:
+        submission = asyncio.create_task(queue.submit(block))
+        await started.wait()
+        submission.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await submission
+        await asyncio.wait_for(finished.wait(), 1)
+        assert await asyncio.wait_for(queue.submit(asyncio.sleep, 0, "next"), 1) == "next"
