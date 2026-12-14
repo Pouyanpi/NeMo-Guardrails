@@ -404,7 +404,7 @@ Do not match on the message text or on `reason`.
 
 `IORails` skips a direction when the messages carry no content for it, and reports `PASSED`.
 An explicit `rail_types=[RailType.OUTPUT]` on a message list with no assistant text runs no output rails.
-Similarly, `rail_types=[RailType.INPUT]` with no user text runs no input rails.
+For input rails, IORails checks the most recent user turn with content, as generation does. A trailing empty user message leaves the previous turn eligible. If there is no user text, the check skips input rails.
 This keeps a rail that requires the missing text from raising and surfacing as a false block.
 
 <Warning>
