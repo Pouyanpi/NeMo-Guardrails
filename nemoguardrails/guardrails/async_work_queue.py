@@ -18,6 +18,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Generic, List, Tuple, TypeVar
 
+from nemoguardrails.exceptions import NonStreamingWorkQueueFullError
+
 T = TypeVar("T")
 
 log = logging.getLogger(__name__)
@@ -41,11 +43,20 @@ class AsyncWorkQueue(Generic[T]):
     # Prevents CPU spin if the error is persistent.
     WORKER_ERROR_BACKOFF_SECONDS: float = 0.1
 
-    def __init__(self, name: str, max_queue_size: int, max_concurrency: int, reject_on_full: bool = False) -> None:
+    def __init__(
+        self,
+        name: str,
+        max_queue_size: int,
+        max_concurrency: int,
+        reject_on_full: bool = False,
+        *,
+        on_rejected: Callable[[], None] | None = None,
+    ) -> None:
         self._name = name  # Used in logging to identify overflows
         self._max_queue_size = max_queue_size
         self._max_concurrency = max_concurrency
         self._reject_on_full = reject_on_full
+        self._on_rejected = on_rejected
 
         # Internal state
         self._queue: asyncio.Queue[WorkItem[T]] = asyncio.Queue(maxsize=max_queue_size)
@@ -121,7 +132,7 @@ class AsyncWorkQueue(Generic[T]):
         """
         Submit a task.
         If queue is full:
-            - self._reject_on_full=True  -> Raises asyncio.QueueFull
+            - self._reject_on_full=True  -> Raises NonStreamingWorkQueueFullError
             - self._reject_on_full=False -> Blocks caller until slot opens
 
         Note: Automatically starts the queue on first submission (lazy initialization).
@@ -139,7 +150,12 @@ class AsyncWorkQueue(Generic[T]):
         # If the queue is full, this will raise an asyncio.QueueFull exception to be caught
         # at a higher-level object (e.g. FastAPI to return a 429 or 503 error)
         if self._reject_on_full:
-            self._queue.put_nowait(item)
+            try:
+                self._queue.put_nowait(item)
+            except asyncio.QueueFull as exc:
+                if self._on_rejected is not None:
+                    self._on_rejected()
+                raise NonStreamingWorkQueueFullError(*exc.args) from exc
         else:
             await self._queue.put(item)
 

@@ -34,7 +34,6 @@ from nemoguardrails.actions.rail_outcome import TransformTarget
 from nemoguardrails.base_guardrails import BaseGuardrails
 from nemoguardrails.exceptions import (
     InvalidCheckRequestError,
-    NonStreamingWorkQueueFullError,
     RailTypeNotConfiguredError,
     StreamingCapacityExceededError,
     StreamingNotSupportedError,
@@ -872,6 +871,7 @@ class IORails(BaseGuardrails):
             max_queue_size=NONSTREAM_QUEUE_DEPTH,
             max_concurrency=NONSTREAM_MAX_CONCURRENCY,
             reject_on_full=True,
+            on_rejected=self._telemetry.queue_rejected,
         )
 
         # Semaphore for streaming concurrency control / load shedding
@@ -1079,13 +1079,7 @@ class IORails(BaseGuardrails):
         """Count queue wait and execution time after startup for a non-streaming request."""
         await self.start()
         with self._telemetry.measure_request():
-            try:
-                return await self._generate_async_queue.submit(operation, *args, **kwargs)
-            except asyncio.QueueFull as e:
-                self._telemetry.rejected(streaming=False)
-                # Same message, more specific type: the server needs to tell
-                # this apart from a full streaming semaphore.
-                raise NonStreamingWorkQueueFullError(*e.args) from e
+            return await self._generate_async_queue.submit(operation, *args, **kwargs)
 
     async def _run_generate(
         self,
@@ -1898,7 +1892,7 @@ class IORails(BaseGuardrails):
                 # is no await between the check and acquire(), no other coroutine can
                 # interleave in asyncio's cooperative model, so this is race-free.
                 if self._stream_semaphore.locked():
-                    self._telemetry.rejected(streaming=True)
+                    self._telemetry.stream_rejected()
                     raise StreamingCapacityExceededError(
                         f"Streaming concurrency limit of {STREAM_MAX_CONCURRENCY} reached"
                     )

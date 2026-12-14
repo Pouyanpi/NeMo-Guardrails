@@ -984,12 +984,13 @@ class _RequestTelemetry:
         with active, traced_request(self.tracer) as request:
             yield request
 
-    def rejected(self, *, streaming: bool) -> None:
+    def queue_rejected(self) -> None:
         if self.metrics_enabled:
-            if streaming:
-                record_stream_rejected()
-            else:
-                record_nonstream_rejected()
+            record_nonstream_rejected()
+
+    def stream_rejected(self) -> None:
+        if self.metrics_enabled:
+            record_stream_rejected()
 
     def blocked(self, direction: RailDirection) -> None:
         if self.metrics_enabled:

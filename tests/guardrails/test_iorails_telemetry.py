@@ -18,7 +18,7 @@
 import asyncio
 import copy
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import pytest_asyncio
@@ -29,7 +29,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode, format_trace_id
 
-from nemoguardrails.exceptions import StreamingCapacityExceededError
+from nemoguardrails.exceptions import NonStreamingWorkQueueFullError, StreamingCapacityExceededError
 from nemoguardrails.guardrails import telemetry
 from nemoguardrails.guardrails.guardrails_types import REQUEST_ID_HEX_CHARS, RailResult, get_request_id
 from nemoguardrails.guardrails.iorails import INTERNAL_ERROR_MESSAGE, REFUSAL_MESSAGE, IORails
@@ -1136,22 +1136,22 @@ class TestGenerateAsyncRequestMetrics:
         assert points == {}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [asyncio.QueueFull, NonStreamingWorkQueueFullError])
+    async def test_queue_full_from_admitted_work_is_an_execution_error(self, iorails_tracing, metric_reader, failure):
+        iorails_tracing._run_generate = AsyncMock(side_effect=failure("operation failed"))
+        with pytest.raises(failure):
+            await iorails_tracing.generate_async(prompt="hello")
+        points = collect_metric_points(metric_reader)
+        assert "guardrails.nonstream.rejections" not in points
+        assert points["guardrails.requests.errors"][0].attributes["error.type"] == failure.__name__
+
+    @pytest.mark.asyncio
     async def test_nonstream_rejections_counter_on_queue_full(self, iorails_tracing, metric_reader):
-        """When the admission queue raises ``asyncio.QueueFull``,
-        ``generate_async`` catches the exception, increments
-        ``guardrails.nonstream.rejections``, and re-raises.
-
-        Note: the rejection also propagates through the outer
-        ``request_metrics()`` wrapper, so ``requests.errors`` and
-        ``request.duration`` fire too — covered by the dedicated
-        dual-signal test below.
-
-        The queue's overflow semantics are covered in
-        ``test_async_work_queue.py``; here we stub ``submit`` to raise
-        directly so the test stays fast and focused on the counter wiring.
-        """
+        """An admission failure increments the queue rejection counter."""
         _stub_safe_pipeline(iorails_tracing)
-        iorails_tracing._generate_async_queue.submit = AsyncMock(side_effect=asyncio.QueueFull("admission queue full"))
+        iorails_tracing._generate_async_queue._queue.put_nowait = Mock(
+            side_effect=asyncio.QueueFull("admission queue full")
+        )
 
         with pytest.raises(asyncio.QueueFull, match="admission queue full"):
             await iorails_tracing.generate_async(messages=[{"role": "user", "content": "hi"}])
@@ -1170,7 +1170,9 @@ class TestGenerateAsyncRequestMetrics:
         through the full lifecycle, even if only briefly.
         """
         _stub_safe_pipeline(iorails_tracing)
-        iorails_tracing._generate_async_queue.submit = AsyncMock(side_effect=asyncio.QueueFull("admission queue full"))
+        iorails_tracing._generate_async_queue._queue.put_nowait = Mock(
+            side_effect=asyncio.QueueFull("admission queue full")
+        )
 
         with pytest.raises(asyncio.QueueFull):
             await iorails_tracing.generate_async(messages=[{"role": "user", "content": "hi"}])
@@ -1231,7 +1233,7 @@ class TestGenerateAsyncRequestMetrics:
     async def test_no_nonstream_rejections_counter_when_metrics_disabled(self, iorails_no_tracing, metric_reader):
         """Metrics disabled → even a QueueFull raise doesn't emit the counter."""
         _stub_safe_pipeline(iorails_no_tracing)
-        iorails_no_tracing._generate_async_queue.submit = AsyncMock(
+        iorails_no_tracing._generate_async_queue._queue.put_nowait = Mock(
             side_effect=asyncio.QueueFull("admission queue full")
         )
 
@@ -1279,7 +1281,9 @@ class TestCheckAsyncRequestMetrics:
     @pytest.mark.asyncio
     async def test_check_nonstream_rejections_counter_on_queue_full(self, iorails_tracing, metric_reader):
         """A QueueFull during check_async increments the nonstream.rejections counter."""
-        iorails_tracing._generate_async_queue.submit = AsyncMock(side_effect=asyncio.QueueFull("admission queue full"))
+        iorails_tracing._generate_async_queue._queue.put_nowait = Mock(
+            side_effect=asyncio.QueueFull("admission queue full")
+        )
 
         with pytest.raises(asyncio.QueueFull, match="admission queue full"):
             await iorails_tracing.check_async([{"role": "user", "content": "hi"}])
