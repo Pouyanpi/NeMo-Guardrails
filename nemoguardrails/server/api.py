@@ -23,7 +23,7 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Callable, List, Optional, Union
+from typing import Any, AsyncIterator, Callable, List, Optional, Union, cast
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -96,7 +96,7 @@ from nemoguardrails.server.schemas.utils import (
     resolve_tool_calls,
     warn_if_thread_history_invalid_for_tool_use,
 )
-from nemoguardrails.types import ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.types import LLMMessages, ToolCallChunk, ToolCallDeltaChunk
 
 try:
     from chainlit.utils import mount_chainlit as _mount_chainlit
@@ -751,7 +751,7 @@ async def chat_completion(body: GuardrailsChatCompletionRequest, request: Reques
                     "(user_messages)."
                 ),
             )
-    messages = body.messages or []
+    messages = cast(LLMMessages, body.messages or [])
     if body.guardrails.context:
         messages.insert(0, {"role": "context", "content": body.guardrails.context})
 
@@ -952,7 +952,7 @@ async def guardrail_check(body: GuardrailCheckRequest, request: Request):
             detail="check_async does not support Colang 2.0 configurations.",
         )
 
-    messages = list(body.messages)
+    messages = cast(LLMMessages, list(body.messages))
     context_prepended = bool(body.guardrails.context)
     if context_prepended:
         messages.insert(0, {"role": "context", "content": body.guardrails.context})

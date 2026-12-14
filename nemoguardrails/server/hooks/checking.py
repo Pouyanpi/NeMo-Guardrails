@@ -22,6 +22,7 @@ from typing import Any, Literal, Optional
 from nemoguardrails.rails.llm.options import RailsResult, RailStatus, ToolViolation, ToolViolationType
 from nemoguardrails.server.hooks.schemas import HookErrorCode
 from nemoguardrails.server.hooks.tool_policy import ToolPolicy
+from nemoguardrails.types import LLMMessages
 
 _UNSPECIFIED_DENY_REASON = "tool call blocked"
 
@@ -45,7 +46,7 @@ class ToolInvocation:
     call_id: Optional[str] = None
 
 
-def check_messages(call: ToolInvocation) -> list[dict]:
+def check_messages(call: ToolInvocation) -> LLMMessages:
     """The one assistant message carrying *call*, as `check_async()` takes it; with no id when the call has none."""
     tool_call: dict[str, Any] = {
         "type": "function",

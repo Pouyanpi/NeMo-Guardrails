@@ -48,8 +48,6 @@ from nemoguardrails.guardrails.compiled_rail import (
     unservable_reason,
 )
 from nemoguardrails.guardrails.guardrails_types import (
-    LLMMessage,
-    LLMMessages,
     RailCallRecord,
     RailDirection,
     RailResult,
@@ -108,7 +106,15 @@ from nemoguardrails.rails.llm.options import (
 )
 from nemoguardrails.streaming import END_OF_STREAM, StreamingHandler
 from nemoguardrails.tracing.constants import GuardrailsAttributes
-from nemoguardrails.types import LLMModel, LLMResponse, LLMResponseChunk, ToolCall, ToolCallChunk
+from nemoguardrails.types import (
+    LLMMessage,
+    LLMMessages,
+    LLMModel,
+    LLMResponse,
+    LLMResponseChunk,
+    ToolCall,
+    ToolCallChunk,
+)
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -384,7 +390,7 @@ def _finalize_block(
     message: LLMMessage = {"role": "assistant", "content": content}
     if not structured:
         return message
-    result = GenerationResponse(response=[message])
+    result = GenerationResponse(response=[dict(message)])
     if log is not None:
         result.log = log
     return result
@@ -399,7 +405,8 @@ def _response_content_for_capture(result: Union[LLMMessage, GenerationResponse])
             content = last.get("content") if isinstance(last, dict) else None
             return content if isinstance(content, str) else None
         return response if isinstance(response, str) else None
-    return result.get("content")
+    content = result.get("content")
+    return content if isinstance(content, str) else None
 
 
 def _raise_on_unsupported_options(options: Optional[GenerationOptions], state: object) -> None:
@@ -478,7 +485,7 @@ def _duplicate_flows_reason(flows: list[str], label: str) -> Optional[str]:
 # from nemoguardrails.rails.llm.llmrails. They should move to a shared checks-helper
 # module that both engines import, rather than IORails depending on the heavy LLMRails
 # module. Tracked for a future refactor.
-def _determine_rails_from_messages(messages: list[dict]) -> Optional[dict]:
+def _determine_rails_from_messages(messages: LLMMessages) -> Optional[dict]:
     """Pick which rails to run from message roles.
 
     user-only -> input, assistant-only -> output, both -> input and output.
@@ -504,7 +511,7 @@ def _determine_rails_from_messages(messages: list[dict]) -> Optional[dict]:
     return {"rails": ["output"]}
 
 
-def _get_last_content_by_role(messages: list[dict], role: str) -> str:
+def _get_last_content_by_role(messages: LLMMessages, role: str) -> str:
     """Return the content of the last message with the given role, or "".
 
     Non-string content (e.g. ``None`` on an assistant tool-call message) is
@@ -914,7 +921,7 @@ class IORails(BaseGuardrails):
         if not self._content_capture_enabled:
             return set()
         # Malformed entries are left for the request itself to reject, inside its span and its error log.
-        well_formed = [message for message in messages if isinstance(message, dict)]
+        well_formed: LLMMessages = [message for message in messages if isinstance(message, dict)]
         return {
             direction
             for direction in directions

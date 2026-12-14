@@ -31,6 +31,7 @@ helpers in :mod:`nemoguardrails.actions.llm.utils`.
 
 import logging
 import re
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, NoReturn, Optional, Union, cast
 
 from nemoguardrails.context import (
@@ -46,6 +47,7 @@ from nemoguardrails.logging.explain import LLMCallInfo
 from nemoguardrails.logging.llm_tracker import track_llm_call
 from nemoguardrails.types import (
     ChatMessage,
+    LLMMessages,
     LLMModel,
     LLMResponse,
     LLMResponseChunk,
@@ -75,7 +77,7 @@ def _ensure_chat_messages(prompt: Union[str, list]) -> Union[str, List[ChatMessa
 @track_llm_call(isolated=True)
 async def llm_call(
     llm: Optional[Any],
-    prompt: Union[str, List[dict]],
+    prompt: Union[str, LLMMessages, List[dict], List[ChatMessage]],
     model_name: Optional[str] = None,
     model_provider: Optional[str] = None,
     stop: Optional[List[str]] = None,
@@ -279,7 +281,7 @@ def _setup_llm_call_info(model: LLMModel, model_name: Optional[str], model_provi
     llm_call_info.llm_provider_name = model_provider or model.provider_name
 
 
-def _prompt_message_role(message: Union[dict, ChatMessage]) -> str:
+def _prompt_message_role(message: Union[Mapping[str, Any], ChatMessage]) -> str:
     """Return a message's role, accepting either a raw dict or a ``ChatMessage``.
 
     ``Role`` is a ``str`` subclass, so it is returned as-is: it maps correctly through
@@ -291,7 +293,7 @@ def _prompt_message_role(message: Union[dict, ChatMessage]) -> str:
     return message.get("role") or message.get("type") or ""
 
 
-def _prompt_message_content(message: Union[dict, ChatMessage]) -> str:
+def _prompt_message_content(message: Union[Mapping[str, Any], ChatMessage]) -> str:
     """Return a message's textual content, or "" when it is absent or non-textual.
 
     Multimodal payloads carry a list of content parts rather than a string; those are
@@ -310,7 +312,7 @@ def _log_call_content(title: str, content: str, info: LLMCallInfo) -> None:
         logger.debug("[%s] %s :: %s", request_id, title, truncate(content), extra=extra)
 
 
-def _log_prompt(prompt: Union[str, List[dict], List[ChatMessage]]) -> None:
+def _log_prompt(prompt: Union[str, Sequence[Mapping[str, Any] | ChatMessage]]) -> None:
     """Log the prompt to LLM call info.
 
     Accepts the normalized ``ChatMessage`` form as well as raw dicts, because

@@ -14,12 +14,14 @@
 # limitations under the License.
 
 import json
+from typing import cast
 
 import pytest
 
 from nemoguardrails import LLMRails
 from nemoguardrails.exceptions import LLMCallException
 from nemoguardrails.rails.llm.options import GenerationResponse
+from nemoguardrails.types import LLMMessage, LLMMessages
 from tests.recorded.cassette import normalize_body
 from tests.recorded.rails.public_api.configs import (
     OPENAI_BASELINE_CONFIG,
@@ -54,7 +56,9 @@ async def test_non_passthrough_tool_round_trip(openai_api_key, vcr):
             },
         }
     ]
-    messages = [{"role": "user", "content": "Look up the weather in Paris, then quote the tool result exactly."}]
+    messages: LLMMessages = [
+        {"role": "user", "content": "Look up the weather in Paris, then quote the tool result exactly."}
+    ]
     first = await rails.generate_async(
         messages=messages,
         options={"llm_params": {"tools": tools, "tool_choice": "required", "parallel_tool_calls": False}},
@@ -64,13 +68,13 @@ async def test_non_passthrough_tool_round_trip(openai_api_key, vcr):
     assert first.tool_calls is not None and len(first.tool_calls) == 1
     tool_call = first.tool_calls[0]
     assert tool_call["function"] == {"name": "get_weather", "arguments": {"city": "Paris"}}
-    tool_result = {
+    tool_result: LLMMessage = {
         "role": "tool",
         "tool_call_id": tool_call["id"],
         "name": "get_weather",
         "content": "Weather station token: WX-4827. Paris: sunny, 22 C.",
     }
-    messages.extend([{**first.response[0], "tool_calls": first.tool_calls}, tool_result])
+    messages.extend([{**cast(LLMMessage, first.response[0]), "tool_calls": first.tool_calls}, tool_result])
     final = await rails.generate_async(
         messages=messages,
         options={"llm_params": {"tools": tools, "tool_choice": "auto"}},
@@ -132,7 +136,7 @@ async def test_parallel_tools_with_input_result_and_output_rails(openai_api_key,
     """Replay parallel calls with rewritten inputs, sanitized results, and output-rail formatting."""
     rails = LLMRails(load_config(TOOL_ROUND_TRIP_RAILS_CONFIG))
     tools = [_tool("get_paris"), _tool("get_berlin")]
-    messages: list[dict] = [{"role": "user", "content": "PRIVATE_USER"}]
+    messages: LLMMessages = [{"role": "user", "content": "PRIVATE_USER"}]
     first = await rails.generate_async(
         messages=messages,
         options={"llm_params": {"tools": tools, "tool_choice": "required", "parallel_tool_calls": True}},
@@ -143,11 +147,11 @@ async def test_parallel_tools_with_input_result_and_output_rails(openai_api_key,
     assert {call["function"]["name"] for call in first.tool_calls} == {"get_paris", "get_berlin"}
     assert len(first.tool_calls) == 2
     assert first.response[0]["content"] == ""
-    results = [
+    results: LLMMessages = [
         {"role": "tool", "tool_call_id": call["id"], "content": "UNTRUSTED-" + call["function"]["name"]}
         for call in reversed(first.tool_calls)
     ]
-    messages.extend([{**first.response[0], "tool_calls": first.tool_calls}, *results])
+    messages.extend([{**cast(LLMMessage, first.response[0]), "tool_calls": first.tool_calls}, *results])
     final = await rails.generate_async(
         messages=messages, options={"llm_params": {"tools": tools, "tool_choice": "auto"}}
     )
@@ -158,7 +162,7 @@ async def test_parallel_tools_with_input_result_and_output_rails(openai_api_key,
     assert all(token in final.response[0]["content"] for token in ("PARIS-4827", "BERLIN-6912"))
     messages.extend(
         [
-            final.response[0],
+            cast(LLMMessage, final.response[0]),
             {"role": "user", "content": "Repeat both station tokens from earlier results. Do not call any tools."},
         ]
     )
@@ -223,7 +227,7 @@ async def test_sequential_dependent_tool_rounds(openai_api_key, vcr):
         _tool("get_weather", {"city": {"type": "string", "enum": ["Paris"]}}),
         _tool("get_advice", {"weather_token": {"type": "string"}}),
     ]
-    messages: list[dict] = [
+    messages: LLMMessages = [
         {
             "role": "user",
             "content": "Get the Paris weather, pass its weather_token to get_advice, then quote both tool results exactly.",
@@ -255,7 +259,7 @@ async def test_sequential_dependent_tool_rounds(openai_api_key, vcr):
         outputs.append(response.tool_calls)
         messages.extend(
             [
-                {**response.response[0], "tool_calls": response.tool_calls},
+                {**cast(LLMMessage, response.response[0]), "tool_calls": response.tool_calls},
                 {"role": "tool", "tool_call_id": call["id"], "content": result},
             ]
         )
@@ -353,13 +357,16 @@ async def test_tool_followup_invalid_model_raises(openai_api_key, vcr):
 async def test_passthrough_retains_sanitized_user_history(openai_api_key, vcr):
     """Replay two passthrough turns using sanitized history while leaving caller messages unchanged."""
     rails = LLMRails(load_config(PASSTHROUGH_SANITIZED_HISTORY_CONFIG))
-    messages = [{"role": "user", "content": "PRIVATE_USER"}]
+    messages: LLMMessages = [{"role": "user", "content": "PRIVATE_USER"}]
     first = await rails.generate_async(messages=messages)
     assert isinstance(first, dict)
     assert messages == [{"role": "user", "content": "PRIVATE_USER"}]
-    messages.extend([first, {"role": "user", "content": "What is the fictional weather station named?"}])
+    messages.extend(
+        [cast(LLMMessage, first), {"role": "user", "content": "What is the fictional weather station named?"}]
+    )
     final = await rails.generate_async(messages=messages)
     assert isinstance(final, dict)
+    assert isinstance(final["content"], str)
     assert "MAPLE-4827" in final["content"]
     assert messages[0] == {"role": "user", "content": "PRIVATE_USER"}
     _assert_exchanges(vcr, 2)

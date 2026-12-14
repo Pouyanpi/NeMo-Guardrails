@@ -47,7 +47,6 @@ from typing import (
 from nemoguardrails.guardrails.guardrails_types import (
     REQUEST_ID_BYTES,
     REQUEST_ID_HEX_CHARS,
-    LLMMessages,
     RailDirection,
     _set_request_id,
     get_request_id,
@@ -64,6 +63,7 @@ from nemoguardrails.tracing.constants import (
     SpanNames,
     SystemConstants,
 )
+from nemoguardrails.types import LLMMessages
 
 log = logging.getLogger(__name__)
 

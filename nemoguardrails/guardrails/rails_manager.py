@@ -56,7 +56,7 @@ from nemoguardrails.llm.taskmanager import LLMTaskManager
 from nemoguardrails.manifests import RailDirection as SurfaceDirection
 from nemoguardrails.rails.llm.config import _get_flow_model, _get_flow_name
 from nemoguardrails.rails.llm.options import ToolViolation, ToolViolationType
-from nemoguardrails.types import ToolCall, UsageInfo
+from nemoguardrails.types import LLMMessages, ToolCall, UsageInfo
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Tracer
@@ -245,7 +245,7 @@ def _refuse_concurrent_rewrite(result: RailResult, flow: str) -> None:
         raise NotImplementedError(f"{flow!r} returned a rewrite while running in parallel, which cannot be applied")
 
 
-def _checked_text(direction: RailDirection, messages: list[dict], bot_response: Optional[str]) -> str:
+def _checked_text(direction: RailDirection, messages: LLMMessages, bot_response: Optional[str]) -> object:
     """Return the text this direction's rails check, which is the text a rewrite replaces."""
     if direction is RailDirection.INPUT:
         return last_user_content(messages)
@@ -254,14 +254,14 @@ def _checked_text(direction: RailDirection, messages: list[dict], bot_response: 
 
 def _result_after_rewrites(
     direction: RailDirection,
-    original_text: str,
-    final_text: str,
+    original_text: object,
+    final_text: str | None,
     records: tuple[RailCallRecord, ...],
     *,
     rewrite_pending: bool,
 ) -> RailResult:
     """Report the text that survived every rail, so a rewrite undone by a later rail is no rewrite."""
-    if final_text == original_text:
+    if final_text is None or final_text == original_text:
         return RailResult(RailOutcome.allow(), records=records, rewrite_pending=rewrite_pending)
     return RailResult(
         RailOutcome.transform([(_REWRITABLE_TARGET[direction], final_text)]),
@@ -272,14 +272,14 @@ def _result_after_rewrites(
 
 def _blocked_after_rewrites(
     blocked: RailResult,
-    original_text: str,
-    final_text: str,
+    original_text: object,
+    final_text: str | None,
     records: tuple[RailCallRecord, ...],
     *,
     rewrite_pending: bool,
 ) -> RailResult:
     """Keep the block as the verdict, and what the rails ahead of it rewrote, so a record of the request keeps a mask."""
-    if final_text == original_text:
+    if final_text is None or final_text == original_text:
         return replace(blocked, records=records, rewrite_pending=rewrite_pending)
     return replace(blocked, records=records, rewrite_before_block=final_text, rewrite_pending=rewrite_pending)
 
@@ -520,7 +520,7 @@ class RailsManager:
             actions[flow] = action
         return actions
 
-    async def is_input_safe(self, messages: list[dict], *, enabled: Union[bool, list[str]] = True) -> RailResult:
+    async def is_input_safe(self, messages: LLMMessages, *, enabled: Union[bool, list[str]] = True) -> RailResult:
         """Run the enabled input rails, short-circuiting on the first failure.
 
         The per-request *enabled* toggle selects which configured input rails run:
@@ -538,7 +538,7 @@ class RailsManager:
         return await self._run_rails_sequential(active, RailDirection.INPUT, messages)
 
     async def is_output_safe(
-        self, messages: list[dict], response: str, *, enabled: Union[bool, list[str]] = True
+        self, messages: LLMMessages, response: str, *, enabled: Union[bool, list[str]] = True
     ) -> RailResult:
         """Run the enabled output rails, short-circuiting on the first failure.
 
@@ -639,7 +639,7 @@ class RailsManager:
 
     async def are_latest_tool_calls_safe(
         self,
-        messages: list[dict],
+        messages: LLMMessages,
         llm_params: Optional[dict],
         *,
         enabled: Union[bool, list[str]] = True,
@@ -709,7 +709,7 @@ class RailsManager:
 
     async def are_tool_results_safe(
         self,
-        messages: list[dict],
+        messages: LLMMessages,
         *,
         enabled: Union[bool, list[str]] = True,
     ) -> RailResult:
@@ -861,7 +861,7 @@ class RailsManager:
         self,
         flow: str,
         direction: RailDirection,
-        messages: list[dict],
+        messages: LLMMessages,
         bot_response: Optional[str] = None,
     ) -> RailResult:
         """Dispatch a single rail flow to its compiled rail and record what it did."""
@@ -986,14 +986,14 @@ class RailsManager:
         self,
         flows: Sequence[str],
         direction: RailDirection,
-        messages: list[dict],
+        messages: LLMMessages,
         bot_response: Optional[str] = None,
     ) -> RailResult:
         """Run a direction's rails in turn, threading each rewrite into the rails behind it."""
         req_id = get_request_id()
         collected: list[RailCallRecord] = []
         original_text = _checked_text(direction, messages, bot_response)
-        final_text = original_text
+        final_text: str | None = None
         # A mask that has not decided on the text by the time this returns left it as sent,
         # whether it failed, blocked, sat behind a block, or was not among *flows* at all.
         masks = self._configured_masks(direction)

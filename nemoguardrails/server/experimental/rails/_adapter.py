@@ -15,7 +15,7 @@
 
 """Adapt Guardrails execution to the proxy content-checking boundary."""
 
-from typing import Any, Protocol
+from typing import Protocol
 
 from nemoguardrails import RailsConfig
 from nemoguardrails.rails.llm.options import RailsResult, RailStatus, RailType
@@ -31,6 +31,7 @@ from nemoguardrails.server.experimental._content_checker import (
     UnsupportedContentCheckerConfiguration,
 )
 from nemoguardrails.server.experimental.provider.types import GuardedMessage
+from nemoguardrails.types import LLMMessage, LLMMessages
 
 
 class _LegacyGuardrails(Protocol):
@@ -38,14 +39,14 @@ class _LegacyGuardrails(Protocol):
 
     async def check_async(
         self,
-        messages: list[dict[str, Any]],
+        messages: LLMMessages,
         rail_types: list[RailType] | None = None,
     ) -> RailsResult: ...
 
     async def shutdown(self) -> None: ...
 
 
-def _message_document(message: GuardedMessage) -> dict[str, str]:
+def _message_document(message: GuardedMessage) -> LLMMessage:
     return {"role": message.role, "content": message.content}
 
 

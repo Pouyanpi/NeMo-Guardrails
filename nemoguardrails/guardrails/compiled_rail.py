@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
 
 from nemoguardrails.actions.rail_outcome import RailOutcome, TransformTarget, require_rail_outcome
-from nemoguardrails.guardrails.guardrails_types import LLMMessages, current_user_turn_index, last_user_content
+from nemoguardrails.guardrails.guardrails_types import current_user_turn_index, last_user_content
 from nemoguardrails.guardrails.rail_guard import rail_error_outcome
 from nemoguardrails.guardrails.telemetry import action_span
 from nemoguardrails.guardrails.tool_schema import Tool, ToolResult
@@ -46,7 +46,7 @@ from nemoguardrails.manifests import (
     parse_configured_surface,
     resolve_import_ref,
 )
-from nemoguardrails.types import ToolCall
+from nemoguardrails.types import LLMMessages, ToolCall
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Tracer

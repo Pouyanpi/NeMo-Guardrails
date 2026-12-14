@@ -22,6 +22,7 @@ import pytest
 
 from nemoguardrails import LLMRails
 from nemoguardrails.rails.llm.options import RailStatus, RailType
+from nemoguardrails.types import LLMMessages
 from tests.recorded.assertions import assert_rails_result
 from tests.recorded.normalization import normalize_rails_result
 from tests.recorded.rails.public_api.configs import (
@@ -41,7 +42,7 @@ pytestmark = [pytest.mark.recorded]
 class CheckScenario:
     id: str
     config: RailsConfigSource
-    messages: list[dict[str, Any]]
+    messages: LLMMessages
     status: RailStatus
     rail: str | None = None
     content: str | None = None

@@ -37,7 +37,7 @@ from nemoguardrails.server.schemas.openai import (
     GuardrailsDataOutput,
     OpenAIModel,
 )
-from nemoguardrails.types import ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.types import LLMMessage, ToolCallChunk, ToolCallDeltaChunk
 
 log = logging.getLogger(__name__)
 
@@ -278,7 +278,7 @@ def warn_if_thread_history_invalid_for_tool_use(messages: List[dict]) -> None:
 
 
 def extract_bot_message_from_response(
-    response: Union[str, dict, GenerationResponse, Tuple[dict, dict]],
+    response: Union[str, LLMMessage, dict, GenerationResponse, Tuple[dict, dict]],
 ) -> Dict[str, Any]:
     """
     Extract the bot message from generate_async response.
@@ -312,8 +312,8 @@ def extract_bot_message_from_response(
         else:
             return {"role": "assistant", "content": str(bot_message)}
     else:
-        # Already a dict
-        return response
+        # Both bare engine results are dictionaries at runtime.
+        return cast(Dict[str, Any], response)
 
 
 def generation_response_to_chat_completion(
