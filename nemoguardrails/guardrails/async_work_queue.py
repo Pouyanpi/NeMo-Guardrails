@@ -24,19 +24,18 @@ T = TypeVar("T")
 log = logging.getLogger(__name__)
 
 
-# --- IMMUTABLE WORK ITEM ---
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True)
 class WorkItem(Generic[T]):
-    """Dataclass with async function, args, kwargs, and a future to return result"""
+    """One submission and the task running it in the submitting context."""
 
     func: Callable[..., Awaitable[T]]
     args: Tuple[Any, ...]
     kwargs: Dict[str, Any]
     future: asyncio.Future[T]
     context: Context
+    task: asyncio.Task[T] | None = None
 
     async def run(self) -> T:
-        """Invoke the callable inside the task's context, including non-coroutine awaitables."""
         return await self.func(*self.args, **self.kwargs)
 
 
@@ -56,6 +55,7 @@ class AsyncWorkQueue(Generic[T]):
         # Internal state
         self._queue: asyncio.Queue[WorkItem[T]] = asyncio.Queue(maxsize=max_queue_size)
         self._workers: List[asyncio.Task] = []
+        self._waiting_for_space: set[asyncio.Task[None]] = set()
         self._busy_count = 0
         self._running = False
 
@@ -93,7 +93,7 @@ class AsyncWorkQueue(Generic[T]):
         # Try to start all workers, cancelling any on failure
         try:
             for i in range(self._max_concurrency):
-                task = asyncio.create_task(self._worker_loop(), name=f"{self._name}_worker_id{i}")
+                task = asyncio.create_task(self._worker_loop(), name=f"{self._name}_worker_id{i}", context=Context())
                 self._workers.append(task)
         except Exception:
             # Cancel any tasks that did start
@@ -106,11 +106,17 @@ class AsyncWorkQueue(Generic[T]):
         self._running = True
 
     async def stop(self, wait_for_completion: bool = True) -> None:
-        """Stop admission and workers; interrupted cleanup can be retried."""
+        """Stop new admissions. Drain accepted work by default or cancel it on forced shutdown."""
         self._running = False
+        for put in self._waiting_for_space:
+            put.cancel()
+
         if wait_for_completion and any(not task.done() for task in self._workers):
             await self._queue.join()
 
+        while not self._queue.empty():
+            self._queue.get_nowait().future.cancel()
+            self._queue.task_done()
         for task in self._workers:
             task.cancel()
 
@@ -120,16 +126,11 @@ class AsyncWorkQueue(Generic[T]):
         self._busy_count = 0
 
     async def submit(self, func: Callable[..., Awaitable[T]], *args: Any, **kwargs: Any) -> T:
-        """
-        Submit a task.
-        If queue is full:
-            - self._reject_on_full=True  -> Raises asyncio.QueueFull
-            - self._reject_on_full=False -> Blocks caller until slot opens
+        """Run work in the submitting context, starting the queue on first use.
 
-        Captures the submitter's context for isolated execution on a worker.
-        Note: Automatically starts the queue on first submission (lazy initialization).
+        A full queue waits for space or raises asyncio.QueueFull
+        when configured to reject. Cancelling the submission cancels its work.
         """
-        # Lazy initialization: auto-start on first use
         if not self._running:
             log.info("AsyncWorkQueue %s not running on first task submit, starting now", self._name)
             await self.start()
@@ -138,38 +139,36 @@ class AsyncWorkQueue(Generic[T]):
         future = loop.create_future()
 
         item = WorkItem(func, args, kwargs, future, copy_context())
+        try:
+            await self._admit(item)
+            return await future
+        except asyncio.CancelledError:
+            future.cancel()
+            if item.task is not None and not item.task.done():
+                item.task.cancel()
+            raise
 
-        # If the queue is full, this will raise an asyncio.QueueFull exception to be caught
-        # at a higher-level object (e.g. FastAPI to return a 429 or 503 error)
-        if self._reject_on_full:
+    async def _admit(self, item: WorkItem[T]) -> None:
+        try:
             self._queue.put_nowait(item)
-        else:
-            await self._queue.put(item)
+            return
+        except asyncio.QueueFull:
+            if self._reject_on_full:
+                raise
 
-        return await future
+        put = asyncio.create_task(self._queue.put(item))
+        self._waiting_for_space.add(put)
+        try:
+            await put
+        finally:
+            self._waiting_for_space.discard(put)
 
     async def _worker_loop(self) -> None:
-        while True:
+        worker = asyncio.current_task()
+        assert worker is not None
+        while not worker.cancelling():
             try:
-                item: WorkItem[T] = await self._queue.get()
-
-                if item.future.cancelled():
-                    self._queue.task_done()
-                    continue
-
-                try:
-                    self._busy_count += 1  # No race condition since it's not await'ed
-                    task = asyncio.create_task(item.run(), context=item.context)
-                    result = await task
-                    if not item.future.cancelled():
-                        item.future.set_result(result)
-                except Exception as e:
-                    if not item.future.cancelled():
-                        item.future.set_exception(e)
-                finally:
-                    self._busy_count -= 1  # No race condition since it's not await'ed
-                    self._queue.task_done()
-
+                await self._execute(await self._queue.get())
             except asyncio.CancelledError:
                 break
 
@@ -180,6 +179,24 @@ class AsyncWorkQueue(Generic[T]):
 
                 # Wait before the worker goes back to waiting for new work queue items
                 await asyncio.sleep(self.WORKER_ERROR_BACKOFF_SECONDS)
+
+    async def _execute(self, item: WorkItem[T]) -> None:
+        self._busy_count += 1
+        try:
+            if item.future.cancelled():
+                return
+            item.task = asyncio.create_task(item.run(), context=item.context)
+            result = await item.task
+            if not item.future.cancelled():
+                item.future.set_result(result)
+        except asyncio.CancelledError:
+            item.future.cancel()
+        except Exception as exc:
+            if not item.future.cancelled():
+                item.future.set_exception(exc)
+        finally:
+            self._busy_count -= 1
+            self._queue.task_done()
 
     async def __aenter__(self):
         """Context manager (used for testing rather than long-lived instance)"""
