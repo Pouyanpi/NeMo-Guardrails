@@ -894,6 +894,7 @@ class _FakeQueue:
 
     def __init__(self, queued: int = 0, active: int = 0) -> None:
         """Initialize with fixed counts the gauge callbacks will read back."""
+        self.is_running = True
         self._queued = queued
         self._active = active
 
@@ -915,7 +916,7 @@ class TestRegisterNonstreamSaturationGauges:
         """After registration, both gauge series exist in the collected
         metric points."""
         fake = _FakeQueue(queued=0, active=0)
-        register_nonstream_saturation_gauges(cast(AsyncWorkQueue, fake), is_running=lambda: True)
+        register_nonstream_saturation_gauges(cast(AsyncWorkQueue, fake))
         points = collect_metric_points(meter_reader)
         assert "guardrails.nonstream.queued" in points
         assert "guardrails.nonstream.active" in points
@@ -924,7 +925,7 @@ class TestRegisterNonstreamSaturationGauges:
         """Callbacks re-read the queue on each collection — bumping the
         fake's counters between collections shows up immediately."""
         fake = _FakeQueue(queued=3, active=7)
-        register_nonstream_saturation_gauges(cast(AsyncWorkQueue, fake), is_running=lambda: True)
+        register_nonstream_saturation_gauges(cast(AsyncWorkQueue, fake))
 
         first = collect_metric_points(meter_reader)
         assert first["guardrails.nonstream.queued"][0].value == 3
@@ -936,19 +937,58 @@ class TestRegisterNonstreamSaturationGauges:
         assert second["guardrails.nonstream.queued"][0].value == 11
         assert second["guardrails.nonstream.active"][0].value == 2
 
+    def test_one_meter_sums_live_engines_and_keeps_observing_after_one_stops(self, meter_reader):
+        first = _FakeQueue(queued=1, active=3)
+        second = _FakeQueue(queued=7, active=2)
+        meter = telemetry.get_meter()
+        assert meter is not None
+        with patch.object(meter, "create_observable_gauge", wraps=meter.create_observable_gauge) as create:
+            for queue in (first, second, first):
+                register_nonstream_saturation_gauges(cast(AsyncWorkQueue, queue))
+        assert create.call_count == 2
+
+        def values():
+            points = collect_metric_points(meter_reader)
+            return [points[name][0].value for name in ("guardrails.nonstream.queued", "guardrails.nonstream.active")]
+
+        assert values() == [8, 5]
+        first.is_running = False
+        assert values() == [7, 2]
+
+    def test_registration_retries_after_one_instrument_fails(self, meter_reader):
+        meter = telemetry.get_meter()
+        assert meter is not None
+        create = meter.create_observable_gauge
+        queue = _FakeQueue(queued=3, active=2)
+        attempts = []
+
+        def fail_second(name, **kwargs):
+            attempts.append(name)
+            if len(attempts) == 2:
+                raise RuntimeError("registration failed")
+            return create(name, **kwargs)
+
+        with patch.object(meter, "create_observable_gauge", side_effect=fail_second):
+            with pytest.raises(RuntimeError, match="registration failed"):
+                register_nonstream_saturation_gauges(cast(AsyncWorkQueue, queue))
+            register_nonstream_saturation_gauges(cast(AsyncWorkQueue, queue))
+
+        assert attempts == ["guardrails.nonstream.queued", "guardrails.nonstream.active", "guardrails.nonstream.active"]
+        assert collect_metric_points(meter_reader)["guardrails.nonstream.active"][0].value == 2
+
     def test_disabled_flag_suppresses_observations(self, meter_reader):
         """When ``is_running()`` returns False the callbacks return [] and
         no data points are exported (soft-disable behaviour used after
         ``IORails.stop()``)."""
         fake = _FakeQueue(queued=5, active=5)
-        enabled = True
-        register_nonstream_saturation_gauges(cast(AsyncWorkQueue, fake), is_running=lambda: enabled)
+        fake.is_running = True
+        register_nonstream_saturation_gauges(cast(AsyncWorkQueue, fake))
 
         enabled_points = collect_metric_points(meter_reader)
         assert enabled_points["guardrails.nonstream.queued"][0].value == 5
         assert enabled_points["guardrails.nonstream.active"][0].value == 5
 
-        enabled = False
+        fake.is_running = False
         disabled_points = collect_metric_points(meter_reader)
         # Callback returned [] — the SDK may either omit the metric entirely
         # or include it with zero data points.  Assert "no observations",
@@ -960,8 +1000,8 @@ class TestRegisterNonstreamSaturationGauges:
         """After soft-disable, flipping the flag back to True resumes
         collection on the same callbacks — matches the stop → start cycle."""
         fake = _FakeQueue(queued=1, active=0)
-        enabled = False
-        register_nonstream_saturation_gauges(cast(AsyncWorkQueue, fake), is_running=lambda: enabled)
+        fake.is_running = False
+        register_nonstream_saturation_gauges(cast(AsyncWorkQueue, fake))
 
         off = collect_metric_points(meter_reader)
         # SDK omits gauges entirely when callbacks return [] (no data points
@@ -969,7 +1009,7 @@ class TestRegisterNonstreamSaturationGauges:
         # so the test doesn't depend on which of the two shapes the SDK picks.
         assert off.get("guardrails.nonstream.queued", []) == []
 
-        enabled = True
+        fake.is_running = True
         on = collect_metric_points(meter_reader)
         assert on["guardrails.nonstream.queued"][0].value == 1
 
@@ -978,7 +1018,7 @@ class TestRegisterNonstreamSaturationGauges:
         with patch.object(telemetry, "_OTEL_AVAILABLE", False):
             telemetry._meter = None
             fake = _FakeQueue()
-            register_nonstream_saturation_gauges(cast(AsyncWorkQueue, fake), is_running=lambda: True)  # must not raise
+            register_nonstream_saturation_gauges(cast(AsyncWorkQueue, fake))  # must not raise
 
     def test_accepts_real_async_work_queue(self):
         """Smoke test: the helper accepts an actual ``AsyncWorkQueue`` — no
@@ -986,4 +1026,4 @@ class TestRegisterNonstreamSaturationGauges:
         real_queue = AsyncWorkQueue(name="t", max_queue_size=4, max_concurrency=2)
         # No meter_reader fixture — we only care that registration doesn't
         # raise on the real class.  Skipped when no meter is configured.
-        register_nonstream_saturation_gauges(real_queue, is_running=lambda: False)
+        register_nonstream_saturation_gauges(real_queue)

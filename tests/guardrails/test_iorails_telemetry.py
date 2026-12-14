@@ -18,7 +18,7 @@
 import asyncio
 import copy
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import pytest_asyncio
@@ -29,7 +29,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode, format_trace_id
 
-from nemoguardrails.exceptions import StreamingCapacityExceededError
+from nemoguardrails.exceptions import NonStreamingWorkQueueFullError, StreamingCapacityExceededError
 from nemoguardrails.guardrails import telemetry
 from nemoguardrails.guardrails.guardrails_types import REQUEST_ID_HEX_CHARS, RailResult, get_request_id
 from nemoguardrails.guardrails.iorails import INTERNAL_ERROR_MESSAGE, REFUSAL_MESSAGE, IORails
@@ -112,7 +112,7 @@ def _gated_generate(gate: asyncio.Event):
     ``gate.wait()`` and returns a fixed response.  Used by tests that
     observe queue / worker state while a request is mid-pipeline."""
 
-    async def _gen(messages, req_id, request_span=None, **kwargs):
+    async def _gen(messages, request, **kwargs):
         await gate.wait()
         return {"role": "assistant", "content": "done"}
 
@@ -953,11 +953,8 @@ class TestStreamAsyncSpanHierarchy:
         active OTEL span (e.g. a FastAPI/gRPC service span), a streaming
         failure must NOT mark that ambient span ERROR.
 
-        Without the ``self._tracing_enabled`` guard in ``_generation_task``,
-        ``trace.get_current_span()`` returns the caller's ambient span
-        (captured by ``asyncio.create_task``'s context snapshot), and the
-        error from the swallowed stream exception would silently corrupt
-        unrelated traces in production.
+        The producer inherits the host's context. It must report its error on
+        the explicit IORails request, whose span is absent when tracing is off.
         """
         with patch.dict("os.environ", {"NVIDIA_API_KEY": "test-key"}):
             # Tracing NOT enabled in the IORails config.
@@ -1003,7 +1000,7 @@ class TestOtelNotInstalled:
                 result = await iorails.generate_async(messages=[{"role": "user", "content": "hi"}])
 
                 assert result == {"role": "assistant", "content": "Hello"}
-                assert iorails._tracing_enabled is False
+                assert iorails._telemetry.tracer is None
                 assert len(exporter.get_finished_spans()) == 0
 
 
@@ -1139,22 +1136,22 @@ class TestGenerateAsyncRequestMetrics:
         assert points == {}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [asyncio.QueueFull, NonStreamingWorkQueueFullError])
+    async def test_queue_full_from_admitted_work_is_an_execution_error(self, iorails_tracing, metric_reader, failure):
+        iorails_tracing._run_generate = AsyncMock(side_effect=failure("operation failed"))
+        with pytest.raises(failure):
+            await iorails_tracing.generate_async(prompt="hello")
+        points = collect_metric_points(metric_reader)
+        assert "guardrails.nonstream.rejections" not in points
+        assert points["guardrails.requests.errors"][0].attributes["error.type"] == failure.__name__
+
+    @pytest.mark.asyncio
     async def test_nonstream_rejections_counter_on_queue_full(self, iorails_tracing, metric_reader):
-        """When the admission queue raises ``asyncio.QueueFull``,
-        ``generate_async`` catches the exception, increments
-        ``guardrails.nonstream.rejections``, and re-raises.
-
-        Note: the rejection also propagates through the outer
-        ``request_metrics()`` wrapper, so ``requests.errors`` and
-        ``request.duration`` fire too — covered by the dedicated
-        dual-signal test below.
-
-        The queue's overflow semantics are covered in
-        ``test_async_work_queue.py``; here we stub ``submit`` to raise
-        directly so the test stays fast and focused on the counter wiring.
-        """
+        """An admission failure increments the queue rejection counter."""
         _stub_safe_pipeline(iorails_tracing)
-        iorails_tracing._generate_async_queue.submit = AsyncMock(side_effect=asyncio.QueueFull("admission queue full"))
+        iorails_tracing._generate_async_queue._queue.put_nowait = Mock(
+            side_effect=asyncio.QueueFull("admission queue full")
+        )
 
         with pytest.raises(asyncio.QueueFull, match="admission queue full"):
             await iorails_tracing.generate_async(messages=[{"role": "user", "content": "hi"}])
@@ -1173,7 +1170,9 @@ class TestGenerateAsyncRequestMetrics:
         through the full lifecycle, even if only briefly.
         """
         _stub_safe_pipeline(iorails_tracing)
-        iorails_tracing._generate_async_queue.submit = AsyncMock(side_effect=asyncio.QueueFull("admission queue full"))
+        iorails_tracing._generate_async_queue._queue.put_nowait = Mock(
+            side_effect=asyncio.QueueFull("admission queue full")
+        )
 
         with pytest.raises(asyncio.QueueFull):
             await iorails_tracing.generate_async(messages=[{"role": "user", "content": "hi"}])
@@ -1234,7 +1233,7 @@ class TestGenerateAsyncRequestMetrics:
     async def test_no_nonstream_rejections_counter_when_metrics_disabled(self, iorails_no_tracing, metric_reader):
         """Metrics disabled → even a QueueFull raise doesn't emit the counter."""
         _stub_safe_pipeline(iorails_no_tracing)
-        iorails_no_tracing._generate_async_queue.submit = AsyncMock(
+        iorails_no_tracing._generate_async_queue._queue.put_nowait = Mock(
             side_effect=asyncio.QueueFull("admission queue full")
         )
 
@@ -1282,7 +1281,9 @@ class TestCheckAsyncRequestMetrics:
     @pytest.mark.asyncio
     async def test_check_nonstream_rejections_counter_on_queue_full(self, iorails_tracing, metric_reader):
         """A QueueFull during check_async increments the nonstream.rejections counter."""
-        iorails_tracing._generate_async_queue.submit = AsyncMock(side_effect=asyncio.QueueFull("admission queue full"))
+        iorails_tracing._generate_async_queue._queue.put_nowait = Mock(
+            side_effect=asyncio.QueueFull("admission queue full")
+        )
 
         with pytest.raises(asyncio.QueueFull, match="admission queue full"):
             await iorails_tracing.check_async([{"role": "user", "content": "hi"}])
@@ -1491,13 +1492,8 @@ class TestStreamAsyncRequestMetrics:
         assert points["guardrails.requests.blocked"][0].attributes["rail.type"] == "Output"
 
     @pytest.mark.asyncio
-    async def test_no_metrics_on_stream_output_block_when_tracing_disabled(self, metric_reader):
-        """Regression guard for the ``self._tracing_enabled`` gate on the
-        output-rail streaming block path: when tracing is disabled, no
-        metrics emit even though the block still happens.  Catches any
-        future removal of the gate on this emit site — the exact class of
-        bug the P1 review flagged on the other streaming path.
-        """
+    async def test_no_metrics_on_stream_output_block_when_metrics_disabled(self, metric_reader):
+        """An output rail can block a stream while metrics are disabled."""
         cfg = copy.deepcopy(NEMOGUARDS_CONFIG)
         cfg["rails"]["output"]["streaming"] = {
             "enabled": True,
@@ -1714,23 +1710,15 @@ class TestNonstreamStateGauges:
 
     @pytest.mark.asyncio
     async def test_stop_then_start_resumes_gauge_observations(self, metric_reader):
-        """``stop()`` → ``start()`` cycle must re-enable observations without
-        re-registering (the ``_gauges_registered`` flag remains True across
-        the cycle; ``self._running`` flipping back to True is what
-        re-enables the callbacks).
-        """
+        """Restarting the same engine resumes observations on the same gauges."""
         with patch.dict("os.environ", {"NVIDIA_API_KEY": "test-key"}):
             iorails = IORails(RailsConfig.from_content(config=_make_metrics_only_config()))
 
         await iorails.start()
-        assert iorails._gauges_registered is True
         await iorails.stop()
 
-        # Restart — must NOT re-register (flag still True) but must resume
-        # reporting because ``self._running`` flips back to True.
         await iorails.start()
         try:
-            assert iorails._gauges_registered is True
             resumed = collect_metric_points(metric_reader)
             assert resumed["guardrails.nonstream.queued"][0].value == 0
             assert resumed["guardrails.nonstream.active"][0].value == 0

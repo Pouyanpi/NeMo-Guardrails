@@ -372,14 +372,14 @@ class TestGenerateAsync:
     @pytest.mark.asyncio
     async def test_unsafe_output_records_block_metric_when_metrics_enabled(self, iorails):
         """When metrics are enabled, an output-rails block records an OUTPUT block metric."""
-        iorails._metrics_enabled = True
+        iorails._telemetry.metrics_enabled = True
         messages = [{"role": "user", "content": "hi"}]
 
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=RailResult.allow())
         iorails.engine_registry.model_call = AsyncMock(return_value=LLMResponse(content="unsafe"))
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=RailResult.block(reason="blocked"))
 
-        with patch("nemoguardrails.guardrails.iorails.record_request_blocked") as record_blocked:
+        with patch("nemoguardrails.guardrails.telemetry.record_request_blocked") as record_blocked:
             result = await iorails.generate_async(messages=messages)
 
         assert result == {"role": "assistant", "content": REFUSAL_MESSAGE}
@@ -734,14 +734,14 @@ class TestIORailsStartErrors:
         Without this, _running stays False while the queue is alive — stop() then no-ops and
         leaks worker tasks (the gap Greptile flagged).
         """
-        iorails._metrics_enabled = True
+        iorails._telemetry.metrics_enabled = True
         iorails.engine_registry.start = AsyncMock()
         iorails.engine_registry.stop = AsyncMock()
         iorails._generate_async_queue.start = AsyncMock()
         iorails._generate_async_queue.stop = AsyncMock()
 
         with patch(
-            "nemoguardrails.guardrails.iorails.register_nonstream_saturation_gauges",
+            "nemoguardrails.guardrails.telemetry.register_nonstream_saturation_gauges",
             side_effect=RuntimeError("gauge registration failed"),
         ):
             with pytest.raises(RuntimeError, match="gauge registration failed"):
@@ -752,12 +752,11 @@ class TestIORailsStartErrors:
         iorails._generate_async_queue.stop.assert_called_once()
         iorails.engine_registry.stop.assert_called_once()
         assert not iorails._running
-        assert not iorails._gauges_registered
 
     @pytest.mark.asyncio
     async def test_start_failed_gauge_registration_invokes_rollback_in_order(self, iorails):
         """Gauge-registration failure rolls back queue first, then registry."""
-        iorails._metrics_enabled = True
+        iorails._telemetry.metrics_enabled = True
         call_order: list[str] = []
 
         async def registry_start():
@@ -782,7 +781,7 @@ class TestIORailsStartErrors:
         iorails._generate_async_queue.stop = queue_stop
 
         with patch(
-            "nemoguardrails.guardrails.iorails.register_nonstream_saturation_gauges",
+            "nemoguardrails.guardrails.telemetry.register_nonstream_saturation_gauges",
             side_effect=gauge_register,
         ):
             with pytest.raises(RuntimeError, match="gauge failed"):
@@ -798,14 +797,14 @@ class TestIORailsStartErrors:
         """Original gauge error propagates even if queue.stop rollback raises.
         Cleanup-path failures must not mask the actionable root cause.
         """
-        iorails._metrics_enabled = True
+        iorails._telemetry.metrics_enabled = True
         iorails.engine_registry.start = AsyncMock()
         iorails.engine_registry.stop = AsyncMock()
         iorails._generate_async_queue.start = AsyncMock()
         iorails._generate_async_queue.stop = AsyncMock(side_effect=RuntimeError("queue rollback boom"))
 
         with patch(
-            "nemoguardrails.guardrails.iorails.register_nonstream_saturation_gauges",
+            "nemoguardrails.guardrails.telemetry.register_nonstream_saturation_gauges",
             side_effect=RuntimeError("gauge failed"),
         ):
             # The GAUGE failure (the root cause) is what propagates, not the rollback failure.
@@ -827,42 +826,17 @@ class TestIORailsStartErrors:
         """With metrics disabled, register_nonstream_saturation_gauges is never called —
         so a hypothetical bug in that helper can't break IORails.start().
         """
-        iorails._metrics_enabled = False
+        iorails._telemetry.metrics_enabled = False
         iorails.engine_registry.start = AsyncMock()
         iorails._generate_async_queue.start = AsyncMock()
 
         with patch(
-            "nemoguardrails.guardrails.iorails.register_nonstream_saturation_gauges",
+            "nemoguardrails.guardrails.telemetry.register_nonstream_saturation_gauges",
             side_effect=AssertionError("must not be called when metrics disabled"),
         ) as gauge_mock:
             await iorails.start()
 
         gauge_mock.assert_not_called()
-        assert iorails._running
-        assert not iorails._gauges_registered
-
-    @pytest.mark.asyncio
-    async def test_gauges_registered_only_once_across_restarts(self, iorails):
-        """``_gauges_registered`` is sticky across stop/start cycles — gauges register once
-        for the lifetime of the IORails instance.  OTEL has no public unregister API for
-        observable instruments; the soft-disable via ``is_running=lambda: self._running``
-        is what makes a stopped IORails emit no observations on the same gauges.
-        """
-        iorails._metrics_enabled = True
-        iorails.engine_registry.start = AsyncMock()
-        iorails.engine_registry.stop = AsyncMock()
-        iorails._generate_async_queue.start = AsyncMock()
-        iorails._generate_async_queue.stop = AsyncMock()
-
-        with patch(
-            "nemoguardrails.guardrails.iorails.register_nonstream_saturation_gauges",
-        ) as gauge_mock:
-            await iorails.start()
-            assert iorails._gauges_registered
-            await iorails.stop()
-            await iorails.start()
-
-        gauge_mock.assert_called_once()
         assert iorails._running
 
 
@@ -1355,24 +1329,24 @@ class TestContentCaptureRecordsWhatTheModelRead:
 
     async def test_the_request_span_carries_the_masked_input(self, iorails):
         """A trace is a downstream system, and masking exists to keep the raw text out of them."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=user_message_rewrite(REWRITE_MASKED_USER))
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=RailResult.allow())
         iorails.engine_registry.model_call = AsyncMock(return_value=LLMResponse(content="sure"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.generate_async(messages=REWRITE_MESSAGES)
 
         assert capture.call_args.args[1][-1]["content"] == REWRITE_MASKED_USER
 
     async def test_an_unmasked_turn_is_captured_as_it_arrived(self, iorails):
         """The ordinary request is unchanged: what the caller sent is what the span records."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=RailResult.allow())
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=RailResult.allow())
         iorails.engine_registry.model_call = AsyncMock(return_value=LLMResponse(content="sure"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.generate_async(messages=REWRITE_MESSAGES)
 
         assert capture.call_args.args[1] == REWRITE_MESSAGES
@@ -1384,70 +1358,70 @@ class TestContentCaptureWithholdsWhatNoMaskReached:
 
     async def test_a_failed_input_mask_withholds_the_input(self, iorails):
         """The mask raised, so the user's message is still as sent and the span records no input."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.INPUT)
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=failed_mask("gliner mask pii on input"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.generate_async(messages=REWRITE_MESSAGES)
 
         assert capture.call_args.args[1] is None
 
     async def test_a_tool_result_block_withholds_an_input_no_mask_reached(self, iorails):
         """Tool-result rails run first, so their block leaves the input mask unrun on the user's message."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.INPUT)
         iorails.rails_manager.are_tool_results_safe = AsyncMock(
             return_value=RailResult.block(reason="unsafe", triggered_rail="tool result check")
         )
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.generate_async(messages=REWRITE_MESSAGES)
 
         assert capture.call_args.args[1] is None
 
     async def test_an_output_mask_turned_off_withholds_the_response(self, iorails):
         """With the output mask off for the request, the response goes out unmasked and the span records none of it."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.OUTPUT)
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=RailResult.allow())
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=allow_with_mask_pending())
         iorails.engine_registry.model_call = AsyncMock(return_value=LLMResponse(content="call me on 555-0100"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.generate_async(messages=REWRITE_MESSAGES)
 
         assert capture.call_args.args[2] is None
 
     async def test_an_output_mask_turned_off_still_records_the_input(self, iorails):
         """The user's message has no mask to wait on, so a pending output mask leaves the input recorded."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.OUTPUT)
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=RailResult.allow())
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=allow_with_mask_pending())
         iorails.engine_registry.model_call = AsyncMock(return_value=LLMResponse(content="call me on 555-0100"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.generate_async(messages=REWRITE_MESSAGES)
 
         assert capture.call_args.args[1] == REWRITE_MESSAGES
 
     async def test_a_response_to_an_unmasked_turn_is_withheld(self, iorails):
         """The model read the turn the input mask never decided on, so its response may repeat it."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.INPUT)
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=allow_with_mask_pending())
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=RailResult.allow())
         iorails.engine_registry.model_call = AsyncMock(return_value=LLMResponse(content="noted, 123-45-6789"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.generate_async(messages=REWRITE_MESSAGES)
 
         assert capture.call_args.args[2] is None
 
     async def test_reasoning_returned_ahead_of_a_masked_answer_is_withheld(self, iorails):
         """Reasoning rejoins the answer after the output masks ran, so the text returned holds what no mask saw."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.OUTPUT)
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=RailResult.allow())
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=bot_message_rewrite("call me on <PHONE>"))
@@ -1455,14 +1429,14 @@ class TestContentCaptureWithholdsWhatNoMaskReached:
             return_value=LLMResponse(content="call me on 555-0100", reasoning="their number is 555-0100")
         )
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.generate_async(messages=REWRITE_MESSAGES)
 
         assert capture.call_args.args[2] is None
 
     async def test_a_structured_response_keeps_its_masked_answer(self, iorails):
         """The structured return keeps reasoning out of the answer, so the masked answer is still recorded."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.OUTPUT)
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=RailResult.allow())
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=bot_message_rewrite("call me on <PHONE>"))
@@ -1470,14 +1444,14 @@ class TestContentCaptureWithholdsWhatNoMaskReached:
             return_value=LLMResponse(content="call me on 555-0100", reasoning="their number is 555-0100")
         )
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.generate_async(messages=REWRITE_MESSAGES, options={"log": {"activated_rails": True}})
 
         assert capture.call_args.args[2] == "call me on <PHONE>"
 
     async def test_a_malformed_message_fails_inside_the_request(self, iorails):
         """Looking for text to mask must not break a request earlier than the request itself would."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.INPUT)
 
         with patch("nemoguardrails.guardrails.iorails.log") as iorails_log, pytest.raises(AttributeError):

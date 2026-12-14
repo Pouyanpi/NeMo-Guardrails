@@ -879,20 +879,20 @@ class TestCheckContentCaptureRecordsMaskedMessages:
 
     async def test_an_input_mask_is_captured_masked(self, iorails):
         """The captured user message is the one the input rails masked."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=user_message_rewrite(MASKED_USER_TEXT))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async([{"role": "user", "content": USER_TEXT}])
 
         assert capture.call_args.args[1] == [{"role": "user", "content": MASKED_USER_TEXT}]
 
     async def test_an_output_mask_is_captured_masked(self, iorails):
         """The captured assistant message is the one the output rails masked."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=bot_message_rewrite(MASKED_BOT_TEXT))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async(CONVERSATION, rail_types=[RailType.OUTPUT])
 
         assert capture.call_args.args[1] == [
@@ -902,11 +902,11 @@ class TestCheckContentCaptureRecordsMaskedMessages:
 
     async def test_both_masks_are_captured_masked(self, iorails):
         """With both directions masked, neither raw text reaches the span."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=user_message_rewrite(MASKED_USER_TEXT))
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=bot_message_rewrite(MASKED_BOT_TEXT))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async(CONVERSATION)
 
         assert capture.call_args.args[1] == [
@@ -916,11 +916,11 @@ class TestCheckContentCaptureRecordsMaskedMessages:
 
     async def test_an_input_mask_is_captured_masked_when_the_output_blocks(self, iorails):
         """A block after an input mask still captures the masked user message."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=user_message_rewrite(MASKED_USER_TEXT))
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=_unsafe("content safety check output"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async(CONVERSATION)
 
         assert capture.call_args.args[1] == [
@@ -930,22 +930,22 @@ class TestCheckContentCaptureRecordsMaskedMessages:
 
     async def test_an_input_mask_is_captured_masked_when_the_input_blocks(self, iorails):
         """A block behind the input mask still captures the user message as the mask left it."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         blocked = replace(_unsafe("content safety check input"), rewrite_before_block=MASKED_USER_TEXT)
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=blocked)
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async([{"role": "user", "content": USER_TEXT}])
 
         assert capture.call_args.args[1] == [{"role": "user", "content": MASKED_USER_TEXT}]
 
     async def test_an_output_mask_is_captured_masked_when_the_output_blocks(self, iorails):
         """A block behind the output mask still captures the checked response as the mask left it."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         blocked = replace(_unsafe("content safety check output"), rewrite_before_block=MASKED_BOT_TEXT)
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=blocked)
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async(CONVERSATION, rail_types=[RailType.OUTPUT])
 
         assert capture.call_args.args[1] == [
@@ -955,21 +955,21 @@ class TestCheckContentCaptureRecordsMaskedMessages:
 
     async def test_an_unmasked_check_is_captured_as_it_arrived(self, iorails):
         """With no rewrite, the span records the messages the caller sent."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         _mock_rails(iorails)
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async(CONVERSATION)
 
         assert capture.call_args.args[1] == CONVERSATION
 
     async def test_an_output_mask_leaves_the_callers_messages_unchanged(self, iorails):
         """Masking for the span copies the conversation rather than editing the caller's list."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         iorails.rails_manager.is_output_safe = AsyncMock(return_value=bot_message_rewrite(MASKED_BOT_TEXT))
         messages = [dict(message) for message in CONVERSATION]
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content"):
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content"):
             await iorails.check_async(messages, rail_types=[RailType.OUTPUT])
 
         assert messages == CONVERSATION
@@ -981,86 +981,86 @@ class TestCheckCaptureWithholdsWhatNoMaskReached:
 
     async def test_a_failed_input_mask_withholds_the_input(self, iorails):
         """The mask raised, so the user's message is still as sent and the span records no input."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.INPUT)
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=failed_mask("gliner mask pii on input"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async([{"role": "user", "content": USER_TEXT}])
 
         assert capture.call_args.args[1] is None
 
     async def test_a_failed_input_mask_still_records_the_block_message(self, iorails):
         """The block's own message carries none of the caller's text, so the span keeps it."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.INPUT)
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=failed_mask("gliner mask pii on input"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async([{"role": "user", "content": USER_TEXT}])
 
         assert capture.call_args.args[2] == INTERNAL_ERROR_MESSAGE
 
     async def test_an_input_block_withholds_a_response_no_output_mask_reached(self, iorails):
         """The output mask never ran on the checked response, so the span records no input."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.OUTPUT)
         _mock_rails(iorails, input_result=_unsafe("content safety check input"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async(CONVERSATION)
 
         assert capture.call_args.args[1] is None
 
     async def test_skipping_the_input_rails_withholds_a_user_message_no_mask_reached(self, iorails):
         """A check of the response alone leaves the configured input mask unrun on the user's message."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.INPUT)
         _mock_rails(iorails)
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async(CONVERSATION, rail_types=[RailType.OUTPUT])
 
         assert capture.call_args.args[1] is None
 
     async def test_skipping_the_input_rails_still_records_the_response_it_reports(self, iorails):
         """The reported response belongs to the output side, which no configured mask guards, so the span keeps it."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.INPUT)
         _mock_rails(iorails)
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async(CONVERSATION, rail_types=[RailType.OUTPUT])
 
         assert capture.call_args.args[2] == BOT_TEXT
 
     async def test_a_check_running_no_rails_withholds_what_it_reports(self, iorails):
         """An empty rail_types reports the user's message as sent, so the span records neither side."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.INPUT)
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async([{"role": "user", "content": USER_TEXT}], rail_types=[])
 
         assert capture.call_args.args[1:] == (None, None)
 
     async def test_a_mask_that_decided_still_records_the_masked_input(self, iorails):
         """Masks that ran leave the span the masked text, as without any pending mask."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         declare_masking_rails(iorails, RailDirection.INPUT)
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=user_message_rewrite(MASKED_USER_TEXT))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async([{"role": "user", "content": USER_TEXT}])
 
         assert capture.call_args.args[1] == [{"role": "user", "content": MASKED_USER_TEXT}]
 
     async def test_without_masking_rails_a_failed_rail_records_the_input(self, iorails):
         """With nothing configured to mask there is nothing to protect, so the span records the message."""
-        iorails._content_capture_enabled = True
+        iorails._telemetry.content_capture_enabled = True
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=rail_failure("content safety check input"))
 
-        with patch("nemoguardrails.guardrails.iorails.set_request_content") as capture:
+        with patch("nemoguardrails.guardrails.telemetry.set_request_content") as capture:
             await iorails.check_async([{"role": "user", "content": USER_TEXT}])
 
         assert capture.call_args.args[1] == [{"role": "user", "content": USER_TEXT}]
@@ -1447,10 +1447,10 @@ class TestCheckToolRailOrchestration:
     )
     async def test_a_tool_block_records_the_directional_block_metric(self, tool_iorails, rail_types, tools, direction):
         """A tool-result block counts as an input block and a tool-call block as an output block."""
-        tool_iorails._metrics_enabled = True
+        tool_iorails._telemetry.metrics_enabled = True
         messages = make_tool_conversation(result_call_id="call_999")
 
-        with patch("nemoguardrails.guardrails.iorails.record_request_blocked") as record_blocked:
+        with patch("nemoguardrails.guardrails.telemetry.record_request_blocked") as record_blocked:
             result = await tool_iorails.check_async(messages, rail_types=rail_types, tools=tools)
 
         assert result.status == RailStatus.BLOCKED

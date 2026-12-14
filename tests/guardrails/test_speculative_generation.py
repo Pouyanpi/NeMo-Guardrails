@@ -323,7 +323,7 @@ class TestSpeculativeGeneration:
             iorails.engine_registry.model_call = slow_llm
             iorails.rails_manager.is_output_safe = AsyncMock()
 
-            with patch("nemoguardrails.guardrails.iorails.record_request_blocked") as record_mock:
+            with patch("nemoguardrails.guardrails.telemetry.record_request_blocked") as record_mock:
                 result = await iorails.generate_async(messages=MESSAGES)
 
         assert result == {"role": "assistant", "content": REFUSAL_MESSAGE}
@@ -348,7 +348,7 @@ class TestSpeculativeGeneration:
             iorails.engine_registry.model_call = fast_llm
             iorails.rails_manager.is_output_safe = AsyncMock()
 
-            with patch("nemoguardrails.guardrails.iorails.record_request_blocked") as record_mock:
+            with patch("nemoguardrails.guardrails.telemetry.record_request_blocked") as record_mock:
                 result = await iorails.generate_async(messages=MESSAGES)
 
         assert result == {"role": "assistant", "content": REFUSAL_MESSAGE}
@@ -639,7 +639,7 @@ class TestASpeculativeTurnCarriesAnUndecidedMask:
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=allow_with_mask_pending())
         iorails.engine_registry.model_call = _hi_model()
 
-        turn = await iorails._do_generate_speculative(MESSAGES, "req-1", {})
+        turn = await iorails._do_generate_speculative(MESSAGES, telemetry.TracedRequest(None, "req-1"), {})
 
         assert turn.input_rewrite_pending is True
 
@@ -648,7 +648,7 @@ class TestASpeculativeTurnCarriesAnUndecidedMask:
         iorails.rails_manager.is_input_safe = AsyncMock(return_value=failed_mask("gliner mask pii on input"))
         iorails.engine_registry.model_call = _hi_model()
 
-        turn = await iorails._do_generate_speculative(MESSAGES, "req-1", {})
+        turn = await iorails._do_generate_speculative(MESSAGES, telemetry.TracedRequest(None, "req-1"), {})
 
         assert turn.blocked_by is not None
         assert turn.input_rewrite_pending is True

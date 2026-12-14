@@ -50,8 +50,7 @@ These metrics expose the internal admission paths so you can detect overload bef
 | `guardrails.nonstream.active` | ObservableGauge | `1` | Requests currently executing on a worker. |
 | `guardrails.nonstream.rejections` | Counter | `1` | Submissions rejected with `NonStreamingWorkQueueFullError` because the admission queue exceeded its depth limit. |
 
-`queued` and `active` are read live at collection time, so dashboards always show the current state.
-After `IORails.stop()` is called, both gauges return no observations rather than stale values.
+At collection time, `queued` and `active` each report a total across the running IORails queues that share the meter. Stopping one engine removes its queue from the total. When the last queue stops, both gauges return no observations.
 
 ### Streaming Path (Concurrency Semaphore)
 

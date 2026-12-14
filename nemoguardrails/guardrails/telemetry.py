@@ -31,8 +31,9 @@ import os
 import secrets
 import time
 import warnings
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from threading import Lock
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -43,6 +44,7 @@ from typing import (
     Optional,
     Tuple,
 )
+from weakref import WeakKeyDictionary, WeakSet
 
 from nemoguardrails.guardrails.guardrails_types import (
     REQUEST_ID_BYTES,
@@ -267,62 +269,58 @@ def _ensure_request_instruments() -> Optional[RequestInstruments]:
     return _request_instruments
 
 
-def register_nonstream_saturation_gauges(
-    queue: "AsyncWorkQueue",
-    is_running: Callable[[], bool],
-) -> None:
-    """Register ``guardrails.nonstream.queued`` + ``guardrails.nonstream.active``
-    ObservableGauges on the module-level Meter.
+class _QueueGauges:
+    """One pair of unlabelled gauges for the live queues on a meter."""
 
-    ObservableGauges read live state at collection time, so both metrics
-    reflect the *current* non-streaming queue + worker occupancy with no
-    drift risk vs. an UpDownCounter lineage.
+    def __init__(self) -> None:
+        self._queues: WeakSet[AsyncWorkQueue] = WeakSet()
+        self._lock = Lock()
+        self._registered: set[str] = set()
 
-    ``is_running`` is a zero-arg callable returning ``bool``, deferred
-    so each collection re-reads the current state (passing the bool
-    directly would bake its start-time value into the closure).  The
-    callbacks return an empty observation list when it returns ``False``
-    — the state the flag holds after ``IORails.stop()`` flips
-    ``self._running`` back to False.  OTEL Python has no public
-    unregister API for observable instruments, so this "no data points"
-    fallback is the only way to stop a dead IORails instance from
-    polluting collection.
+    def include(self, queue: "AsyncWorkQueue", meter: "Meter") -> None:
+        with self._lock:
+            self._queues.add(queue)
+        for name, read, description in (
+            (
+                MetricNames.NONSTREAM_QUEUED,
+                lambda q: q.num_pending(),
+                "Non-streaming requests buffered in the admission queue",
+            ),
+            (
+                MetricNames.NONSTREAM_ACTIVE,
+                lambda q: q.num_busy_workers(),
+                "Non-streaming requests currently executing on a worker",
+            ),
+        ):
+            if name not in self._registered:
+                meter.create_observable_gauge(name, callbacks=[self._callback(read)], description=description, unit="1")
+                self._registered.add(name)
 
-    No-op when the OTEL API is unavailable or no MeterProvider is
-    configured.
-    """
-    meter = get_meter()
-    if meter is None:
-        return
+    def _callback(
+        self, read: Callable[["AsyncWorkQueue"], int]
+    ) -> Callable[["CallbackOptions"], Iterable["Observation"]]:
+        def collect(options: "CallbackOptions") -> Iterable["Observation"]:
+            with self._lock:
+                live = [queue for queue in self._queues if queue.is_running]
+            return [Observation(sum(read(queue) for queue in live))] if live else []
 
-    def _queued_callback(options: "CallbackOptions") -> Iterable["Observation"]:
-        """Observe current backlog: items in the admission queue not yet
-        picked up by a worker.  Returns ``[]`` after ``IORails.stop()``
-        so a dead instance emits no data points."""
-        if not is_running():
-            return []
-        return [Observation(queue.num_pending())]
+        return collect
 
-    def _active_callback(options: "CallbackOptions") -> Iterable["Observation"]:
-        """Observe current occupancy: workers currently executing a
-        WorkItem.  Returns ``[]`` after ``IORails.stop()``, same
-        rationale as :func:`_queued_callback`."""
-        if not is_running():
-            return []
-        return [Observation(queue.num_busy_workers())]
 
-    meter.create_observable_gauge(
-        MetricNames.NONSTREAM_QUEUED,
-        callbacks=[_queued_callback],
-        description="Non-streaming requests buffered in the admission queue",
-        unit="1",
-    )
-    meter.create_observable_gauge(
-        MetricNames.NONSTREAM_ACTIVE,
-        callbacks=[_active_callback],
-        description="Non-streaming requests currently executing on a worker",
-        unit="1",
-    )
+_queue_gauges: WeakKeyDictionary["Meter", _QueueGauges] = WeakKeyDictionary()
+_queue_registration_lock = Lock()
+
+
+def register_nonstream_saturation_gauges(queue: "AsyncWorkQueue") -> None:
+    """Register each gauge once per meter and include this queue while it is running."""
+    with _queue_registration_lock:
+        meter = get_meter()
+        if meter is None:
+            return
+        gauges = _queue_gauges.get(meter)
+        if gauges is None:
+            gauges = _queue_gauges[meter] = _QueueGauges()
+        gauges.include(queue, meter)
 
 
 _INVALID_TRACE_ID = 0
@@ -956,6 +954,60 @@ class TracedRequest(NamedTuple):
 
     span: Optional["Span"]
     request_id: str
+
+    def capture_content(self, messages: Optional[LLMMessages], output: Optional[str]) -> None:
+        """Record the content the pipeline selected for this request."""
+        set_request_content(self.span, messages, output)
+
+
+class _RequestTelemetry:
+    """The tracing and metrics policy for one IORails engine."""
+
+    def __init__(self, tracing: Optional["TracingConfig"], metrics: Optional["MetricsConfig"]) -> None:
+        tracing_enabled = is_tracing_enabled(tracing)
+        self.tracer = get_tracer() if tracing_enabled else None
+        self.metrics_enabled = are_metrics_enabled(metrics)
+        self.content_capture_enabled = tracing_enabled and is_content_capture_enabled(tracing)
+
+    def observe_queue(self, queue: "AsyncWorkQueue") -> None:
+        if self.metrics_enabled:
+            register_nonstream_saturation_gauges(queue)
+
+    def measure_request(self) -> AbstractContextManager[None]:
+        """Count and time the request including admission."""
+        return request_metrics() if self.metrics_enabled else nullcontext()
+
+    @contextmanager
+    def execution(self, *, streaming: bool = False) -> Generator[TracedRequest, None, None]:
+        """Assign a request ID and open the span where the admitted work runs."""
+        active = stream_active_metric() if streaming and self.metrics_enabled else nullcontext()
+        with active, traced_request(self.tracer) as request:
+            yield request
+
+    def queue_rejected(self) -> None:
+        if self.metrics_enabled:
+            record_nonstream_rejected()
+
+    def stream_rejected(self) -> None:
+        if self.metrics_enabled:
+            record_stream_rejected()
+
+    def blocked(self, direction: RailDirection) -> None:
+        if self.metrics_enabled:
+            record_request_blocked(direction)
+
+    def stream_failed(self, request: TracedRequest, exc: Exception) -> None:
+        """Report the producer exception before it becomes a stream chunk."""
+        record_span_error(request.span, exc)
+        if self.metrics_enabled:
+            record_request_error(exc)
+
+    def speculation_finished(self, request: TracedRequest, *, input_first: bool, blocked: bool) -> None:
+        input_rails = GuardrailsAttributes.SPECULATIVE_FIRST_COMPLETED_INPUT_RAILS
+        first = input_rails if input_first else GuardrailsAttributes.SPECULATIVE_FIRST_COMPLETED_GENERATION
+        if blocked:
+            self.blocked(RailDirection.INPUT)
+        set_speculative_span_attrs(request.span, first, input_rails if blocked else "none")
 
 
 def _cleanup_request_id(token) -> None:

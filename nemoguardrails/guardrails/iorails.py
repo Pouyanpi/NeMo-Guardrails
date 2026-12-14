@@ -25,16 +25,15 @@ import json
 import logging
 import time
 import warnings
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import nullcontext, suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, ParamSpec, TypeVar, Union
 
 from nemoguardrails.actions.rail_outcome import TransformTarget
 from nemoguardrails.base_guardrails import BaseGuardrails
 from nemoguardrails.exceptions import (
     InvalidCheckRequestError,
-    NonStreamingWorkQueueFullError,
     RailTypeNotConfiguredError,
     StreamingCapacityExceededError,
     StreamingNotSupportedError,
@@ -64,23 +63,7 @@ from nemoguardrails.guardrails.guardrails_types import (
 )
 from nemoguardrails.guardrails.model_runtime import ModelRuntime
 from nemoguardrails.guardrails.rails_manager import RailsManager
-from nemoguardrails.guardrails.telemetry import (
-    are_metrics_enabled,
-    get_tracer,
-    is_content_capture_enabled,
-    is_tracing_enabled,
-    record_nonstream_rejected,
-    record_request_blocked,
-    record_request_error,
-    record_span_error,
-    record_stream_rejected,
-    register_nonstream_saturation_gauges,
-    request_metrics,
-    set_request_content,
-    set_speculative_span_attrs,
-    stream_active_metric,
-    traced_request,
-)
+from nemoguardrails.guardrails.telemetry import _RequestTelemetry
 from nemoguardrails.guardrails.tool_parsing import parse_tool_definitions
 from nemoguardrails.llm.call import stream_chunk_metadata
 from nemoguardrails.llm.clients._errors import (
@@ -107,11 +90,13 @@ from nemoguardrails.rails.llm.options import (
     RailType,
 )
 from nemoguardrails.streaming import END_OF_STREAM, StreamingHandler
-from nemoguardrails.tracing.constants import GuardrailsAttributes
 from nemoguardrails.types import LLMModel, LLMResponse, LLMResponseChunk, ToolCall, ToolCallChunk
 
 if TYPE_CHECKING:
-    from opentelemetry.trace import Span
+    from nemoguardrails.guardrails.telemetry import TracedRequest
+
+_Params = ParamSpec("_Params")
+_Result = TypeVar("_Result")
 
 log = logging.getLogger(__name__)
 
@@ -851,22 +836,13 @@ class IORails(BaseGuardrails):
         self.config = config
         self._injected_main = llm
 
-        # Create the OTEL tracer (if enabled in config).
-        # Pass to shared model instrumentation and RailsManager under the request parent
-        self._tracing_enabled = is_tracing_enabled(config.tracing)
-        self._tracer = get_tracer() if self._tracing_enabled else None
-        self._metrics_enabled = are_metrics_enabled(config.metrics)
-        # Content capture only makes sense when tracing is on — there's no
-        # point recording prompts/responses onto spans that won't be exported.
-        # The flag itself is resolved from config + env var by the helper.
-        self._content_capture_enabled = self._tracing_enabled and is_content_capture_enabled(config.tracing)
-
+        self._telemetry = _RequestTelemetry(config.tracing, config.metrics)
         self.engine_registry = ModelRuntime(
             config.models,
             main_model=llm,
-            tracer=self._tracer,
-            metrics_enabled=self._metrics_enabled,
-            content_capture_enabled=self._content_capture_enabled,
+            tracer=self._telemetry.tracer,
+            metrics_enabled=self._telemetry.metrics_enabled,
+            content_capture_enabled=self._telemetry.content_capture_enabled,
         )
         self.rails_manager = RailsManager(
             engine_registry=self.engine_registry,
@@ -881,8 +857,8 @@ class IORails(BaseGuardrails):
             tool_result_flows=config.rails.tool_result.flows,
             per_tool_call_flows=config.rails.tool_call.per_tool,
             per_tool_result_flows=config.rails.tool_result.per_tool,
-            tracer=self._tracer,
-            content_capture_enabled=self._content_capture_enabled,
+            tracer=self._telemetry.tracer,
+            content_capture_enabled=self._telemetry.content_capture_enabled,
         )
         self._speculative_generation = self._speculative_generation_allowed(config)
 
@@ -895,14 +871,11 @@ class IORails(BaseGuardrails):
             max_queue_size=NONSTREAM_QUEUE_DEPTH,
             max_concurrency=NONSTREAM_MAX_CONCURRENCY,
             reject_on_full=True,
+            on_rejected=self._telemetry.queue_rejected,
         )
 
         # Semaphore for streaming concurrency control / load shedding
         self._stream_semaphore = asyncio.Semaphore(STREAM_MAX_CONCURRENCY)
-
-        # ObservableGauges are created lazily on first ``start()`` because
-        # they need a reference to an AsyncWorkQueue which has been started.
-        self._gauges_registered = False
 
         if _report_usage:
             from nemoguardrails.telemetry import RailsEngineEnum, report_usage
@@ -911,7 +884,7 @@ class IORails(BaseGuardrails):
 
     def _masks_awaiting(self, messages: LLMMessages, directions: tuple[RailDirection, ...]) -> set[RailDirection]:
         """Which of *directions* have configured masks yet to decide on text *messages* carry."""
-        if not self._content_capture_enabled:
+        if not self._telemetry.content_capture_enabled:
             return set()
         # Malformed entries are left for the request itself to reject, inside its span and its error log.
         well_formed = [message for message in messages if isinstance(message, dict)]
@@ -971,15 +944,7 @@ class IORails(BaseGuardrails):
             await self.engine_registry.start()
             self._owned_components.add("queue")
             await self._generate_async_queue.start()
-            # Queue is now live; register the state-observing ObservableGauges.
-            # ``lambda: self._running`` is checked at collect time so the gauges
-            # report empty lists once the engine has been stopped.
-            if self._metrics_enabled and not self._gauges_registered:
-                register_nonstream_saturation_gauges(
-                    self._generate_async_queue,
-                    is_running=lambda: self._running,
-                )
-                self._gauges_registered = True
+            self._telemetry.observe_queue(self._generate_async_queue)
         except BaseException:
             await rollback_startup(self._stop)
             raise
@@ -1106,17 +1071,15 @@ class IORails(BaseGuardrails):
         ``nonstream.rejections`` — honest dual-signal reporting.
         """
         messages = self._convert_to_messages(prompt, messages)
+        return await self._submit_request(self._run_generate, messages, options=options, **kwargs)
+
+    async def _submit_request(
+        self, operation: Callable[_Params, Awaitable[_Result]], /, *args: _Params.args, **kwargs: _Params.kwargs
+    ) -> _Result:
+        """Count queue wait and execution time after startup for a non-streaming request."""
         await self.start()
-        metrics_ctx = request_metrics() if self._metrics_enabled else nullcontext()
-        with metrics_ctx:
-            try:
-                return await self._generate_async_queue.submit(self._run_generate, messages, options=options, **kwargs)
-            except asyncio.QueueFull as e:
-                if self._metrics_enabled:
-                    record_nonstream_rejected()
-                # Same message, more specific type: the server needs to tell
-                # this apart from a full streaming semaphore.
-                raise NonStreamingWorkQueueFullError(*e.args) from e
+        with self._telemetry.measure_request():
+            return await self._generate_async_queue.submit(operation, *args, **kwargs)
 
     async def _run_generate(
         self,
@@ -1124,34 +1087,25 @@ class IORails(BaseGuardrails):
         options: Optional[Union[dict, GenerationOptions]] = None,
         **kwargs,
     ) -> Union[LLMMessage, GenerationResponse]:
-        """Runs inside a queue worker task.  Wraps the pipeline in
-        ``traced_request`` so each request gets its own span + request ID,
-        then delegates to ``_do_generate`` for the actual input rails →
-        LLM → output rails flow.  Metrics are emitted at the outer
-        lifecycle scope by ``generate_async``, not here.
-        """
-        tracer = self._tracer if self._tracing_enabled else None
+        """Open the request span in the worker so the rails and model inherit it."""
         # A generation's messages carry no response to mask, only the user turn.
         conversation = _TurnConversation(
             messages=messages, masks_pending=self._masks_awaiting(messages, (RailDirection.INPUT,))
         )
-        with traced_request(tracer) as (request_span, req_id):
+        with self._telemetry.execution() as request:
+            req_id = request.request_id
             t0 = time.monotonic()
             try:
                 result = await self._do_generate(
-                    messages, req_id, request_span, conversation=conversation, options=options, **kwargs
+                    messages, request, conversation=conversation, options=options, **kwargs
                 )
             except Exception:
                 elapsed_ms = (time.monotonic() - t0) * 1000
                 log.error("[%s] generate_async failed time=%.1fms", req_id, elapsed_ms, exc_info=True)
                 raise
-            # Captured at the traced_request boundary, so a future early-return in _do_generate
-            # is covered. The messages are the ones the rails left, which the model read unless a
-            # rail blocked: a span carrying the text a mask removed would defeat the mask, and
-            # text a configured mask never decided on is withheld rather than recorded as sent.
-            if self._content_capture_enabled:
-                set_request_content(
-                    request_span,
+            # Capture after the pipeline returns so every exit respects applied and pending masks.
+            if self._telemetry.content_capture_enabled:
+                request.capture_content(
                     _generation_input_for_capture(conversation),
                     _generation_output_for_capture(conversation, _response_content_for_capture(result)),
                 )
@@ -1182,14 +1136,15 @@ class IORails(BaseGuardrails):
     async def _do_generate(
         self,
         messages: LLMMessages,
-        req_id: str,
-        request_span: Optional["Span"] = None,
+        request: "TracedRequest",
+        /,
         *,
         conversation: Optional["_TurnConversation"] = None,
         options: Optional[Union[dict, GenerationOptions]] = None,
         **kwargs,
     ) -> Union[LLMMessage, GenerationResponse]:
         """Core pipeline: tool-result rails -> input rails -> LLM call -> tool-call + output rails."""
+        req_id = request.request_id
         log.info("[%s] generate_async called", req_id)
         log.debug("[%s] generate_async messages=%s", req_id, truncate(messages))
 
@@ -1224,13 +1179,12 @@ class IORails(BaseGuardrails):
         records.extend(tool_result.records)
         if not tool_result.is_safe:
             log.info("[%s] Tool result blocked: %s", req_id, display_reason(tool_result))
-            if self._metrics_enabled:
-                record_request_blocked(RailDirection.INPUT)
+            self._telemetry.blocked(RailDirection.INPUT)
             return _blocked_return(tool_result)
 
         if self._speculative_generation:
             turn = await self._do_generate_speculative(
-                messages, req_id, llm_kwargs, request_span, input_enabled=input_enabled, records_out=records
+                messages, request, llm_kwargs, input_enabled=input_enabled, records_out=records
             )
         else:
             turn = await self._do_generate_sequential(
@@ -1266,8 +1220,7 @@ class IORails(BaseGuardrails):
             records.extend(tool_call.records)
             if not tool_call.is_safe:
                 log.info("[%s] Tool call blocked: %s", req_id, display_reason(tool_call))
-                if self._metrics_enabled:
-                    record_request_blocked(RailDirection.OUTPUT)
+                self._telemetry.blocked(RailDirection.OUTPUT)
                 return _blocked_return(tool_call)
 
         # Output rails check the final answer, not reasoning traces.
@@ -1282,8 +1235,7 @@ class IORails(BaseGuardrails):
             records.extend(output_result.records)
             if not output_result.is_safe:
                 log.info("[%s] Output blocked: %s", req_id, display_reason(output_result))
-                if self._metrics_enabled:
-                    record_request_blocked(RailDirection.OUTPUT)
+                self._telemetry.blocked(RailDirection.OUTPUT)
                 return _blocked_return(output_result)
             # The model read a turn the input mask never decided on, so its response may repeat it.
             if conversation is not None and (turn.input_rewrite_pending or output_result.rewrite_pending):
@@ -1339,8 +1291,7 @@ class IORails(BaseGuardrails):
             records_out.extend(input_result.records)
         if not input_result.is_safe:
             log.info("[%s] Input blocked: %s", req_id, display_reason(input_result))
-            if self._metrics_enabled:
-                record_request_blocked(RailDirection.INPUT)
+            self._telemetry.blocked(RailDirection.INPUT)
             rewritten_messages = _apply_input_rewrite_before_block(messages, input_result)
             return _GeneratedTurn(
                 response=None,
@@ -1369,14 +1320,14 @@ class IORails(BaseGuardrails):
     async def _do_generate_speculative(
         self,
         messages: LLMMessages,
-        req_id: str,
+        request: "TracedRequest",
         llm_kwargs: dict,
-        request_span: Optional["Span"] = None,
         *,
         input_enabled: Union[bool, list[str]] = True,
         records_out: Optional[list[RailCallRecord]] = None,
     ) -> _GeneratedTurn:
         """Speculative path: input rails and LLM generation race, so no rewrite can arrive."""
+        req_id = request.request_id
         log.info("[%s] Speculative generation: launching input rails + LLM concurrently", req_id)
 
         rails_task = asyncio.create_task(self.rails_manager.is_input_safe(messages, enabled=input_enabled))
@@ -1386,9 +1337,8 @@ class IORails(BaseGuardrails):
             turn = await self._parallel_input_rail_and_response_generation(
                 rails_task,
                 gen_task,
-                req_id,
+                request,
                 messages,
-                request_span,
                 records_out=records_out,
             )
         except BaseException as outer_exc:
@@ -1420,13 +1370,13 @@ class IORails(BaseGuardrails):
         self,
         rails_task: asyncio.Task,
         gen_task: asyncio.Task,
-        req_id: str,
+        request: "TracedRequest",
         messages: LLMMessages,
-        request_span: Optional["Span"] = None,
         *,
         records_out: Optional[list[RailCallRecord]] = None,
     ) -> _GeneratedTurn:
         """Race input rails against LLM generation, returning the turn either outcome produces."""
+        req_id = request.request_id
         main_prompt = serialize_prompt(messages)
 
         def _record_generation(timed: TimedLLMResponse) -> None:
@@ -1436,13 +1386,8 @@ class IORails(BaseGuardrails):
 
         done, _ = await asyncio.wait({rails_task, gen_task}, return_when=asyncio.FIRST_COMPLETED)
 
-        first_completed = (
-            GuardrailsAttributes.SPECULATIVE_FIRST_COMPLETED_INPUT_RAILS
-            if rails_task in done
-            else GuardrailsAttributes.SPECULATIVE_FIRST_COMPLETED_GENERATION
-        )
-
-        if rails_task in done:
+        input_first = rails_task in done
+        if input_first:
             input_result = rails_task.result()
             if records_out is not None:
                 records_out.extend(input_result.records)
@@ -1459,11 +1404,7 @@ class IORails(BaseGuardrails):
                     _record_generation(gen_result)
                 elif isinstance(gen_result, BaseException) and not isinstance(gen_result, asyncio.CancelledError):
                     log.warning("[%s] LLM generation error suppressed: %s", req_id, gen_result)
-                if self._metrics_enabled:
-                    record_request_blocked(RailDirection.INPUT)
-                set_speculative_span_attrs(
-                    request_span, first_completed, GuardrailsAttributes.SPECULATIVE_FIRST_COMPLETED_INPUT_RAILS
-                )
+                self._telemetry.speculation_finished(request, input_first=input_first, blocked=True)
                 return _GeneratedTurn(
                     response=None,
                     messages=messages,
@@ -1473,7 +1414,6 @@ class IORails(BaseGuardrails):
 
             # Rails passed — wait for generation to finish
             timed = await gen_task
-            set_speculative_span_attrs(request_span, first_completed, "none")
         else:
             # Generation finished first — wait for rails verdict
             timed = gen_task.result()
@@ -1485,11 +1425,7 @@ class IORails(BaseGuardrails):
             if not input_result.is_safe:
                 log.info("[%s] Input blocked (speculative, gen-first): %s", req_id, display_reason(input_result))
                 _record_generation(timed)
-                if self._metrics_enabled:
-                    record_request_blocked(RailDirection.INPUT)
-                set_speculative_span_attrs(
-                    request_span, first_completed, GuardrailsAttributes.SPECULATIVE_FIRST_COMPLETED_INPUT_RAILS
-                )
+                self._telemetry.speculation_finished(request, input_first=input_first, blocked=True)
                 return _GeneratedTurn(
                     response=None,
                     messages=messages,
@@ -1497,8 +1433,7 @@ class IORails(BaseGuardrails):
                     input_rewrite_pending=input_result.rewrite_pending,
                 )
 
-            set_speculative_span_attrs(request_span, first_completed, "none")
-
+        self._telemetry.speculation_finished(request, input_first=input_first, blocked=False)
         log.debug("[%s] Main LLM response: %s", req_id, truncate(timed.response.content))
         _record_generation(timed)
         return _GeneratedTurn(
@@ -1578,28 +1513,18 @@ class IORails(BaseGuardrails):
         _reject_unreadable_tools(tools)
         if rail_types is not None:
             self._validate_requested_rail_types(rail_types)
-        await self.start()
-        metrics_ctx = request_metrics() if self._metrics_enabled else nullcontext()
-        with metrics_ctx:
-            try:
-                return await self._generate_async_queue.submit(self._run_check, messages, rail_types, tools)
-            except asyncio.QueueFull as e:
-                if self._metrics_enabled:
-                    record_nonstream_rejected()
-                # Same message, more specific type: the server needs to tell
-                # this apart from a full streaming semaphore.
-                raise NonStreamingWorkQueueFullError(*e.args) from e
+        return await self._submit_request(self._run_check, messages, rail_types, tools)
 
     async def _run_check(
         self, messages: LLMMessages, rail_types: Optional[list[RailType]], tools: Optional[list[dict]]
     ) -> RailsResult:
         """Queue-worker entry for ``check_async``: wrap the rails in a request span."""
-        tracer = self._tracer if self._tracing_enabled else None
         conversation = _TurnConversation(
             messages=messages,
             masks_pending=self._masks_awaiting(messages, (RailDirection.INPUT, RailDirection.OUTPUT)),
         )
-        with traced_request(tracer) as (request_span, req_id):
+        with self._telemetry.execution() as request:
+            req_id = request.request_id
             t0 = time.monotonic()
             try:
                 result = await self._do_check(messages, rail_types, req_id, tools=tools, conversation=conversation)
@@ -1610,9 +1535,8 @@ class IORails(BaseGuardrails):
             # The messages as the rails masked them, as _run_generate captures them. A check's
             # messages carry the checked response too, so an output mask must reach them as well,
             # and text a configured mask never decided on is withheld rather than recorded as sent.
-            if self._content_capture_enabled:
-                set_request_content(
-                    request_span,
+            if self._telemetry.content_capture_enabled:
+                request.capture_content(
                     _check_input_for_capture(conversation),
                     _check_output_for_capture(result, conversation),
                 )
@@ -1675,8 +1599,7 @@ class IORails(BaseGuardrails):
                 conversation.record_masks(RailDirection.INPUT, pending=input_result.rewrite_pending)
                 if not input_result.is_safe:
                     log.info("[%s] Input blocked: %s", req_id, display_reason(input_result))
-                    if self._metrics_enabled:
-                        record_request_blocked(RailDirection.INPUT)
+                    self._telemetry.blocked(RailDirection.INPUT)
                     conversation.messages = _apply_input_rewrite_before_block(messages, input_result)
                     return _blocked_check_result(input_result)
                 rewritten = _rewritten_user_message(input_result)
@@ -1704,8 +1627,7 @@ class IORails(BaseGuardrails):
                 conversation.record_masks(RailDirection.OUTPUT, pending=output_result.rewrite_pending)
                 if not output_result.is_safe:
                     log.info("[%s] Output blocked: %s", req_id, display_reason(output_result))
-                    if self._metrics_enabled:
-                        record_request_blocked(RailDirection.OUTPUT)
+                    self._telemetry.blocked(RailDirection.OUTPUT)
                     conversation.messages = _apply_output_rewrite_before_block(messages, output_result)
                     return _blocked_check_result(output_result)
                 rewritten = _rewritten_bot_message(output_result)
@@ -1747,8 +1669,7 @@ class IORails(BaseGuardrails):
         if result.is_safe:
             return None
         log.info("[%s] Tool results blocked: %s", req_id, display_reason(result))
-        if self._metrics_enabled:
-            record_request_blocked(RailDirection.INPUT)
+        self._telemetry.blocked(RailDirection.INPUT)
         return _blocked_check_result(result)
 
     async def _check_latest_tool_calls(
@@ -1761,8 +1682,7 @@ class IORails(BaseGuardrails):
         if result.is_safe:
             return None
         log.info("[%s] Tool calls blocked: %s", req_id, display_reason(result))
-        if self._metrics_enabled:
-            record_request_blocked(RailDirection.OUTPUT)
+        self._telemetry.blocked(RailDirection.OUTPUT)
         return _blocked_check_result(result)
 
     def _validate_streaming_with_output_rails(self) -> None:
@@ -1843,19 +1763,10 @@ class IORails(BaseGuardrails):
         # (see the shared model adapter), so a plain rebind is sufficient.
         accumulated_tool_calls: list[ToolCall] = []
 
-        async def _generation_task(request_span):
-            """Background task: input rails → stream LLM chunks → push to handler.
-
-            ``request_span`` is the IORails request span (or ``None`` when
-            tracing is disabled), captured by the caller from
-            ``traced_request`` and passed in explicitly — never fetched via
-            ``trace.get_current_span()`` which could return the host app's
-            ambient span and pollute unrelated traces.
-
-            Inherits the request ID from the caller context via create_task().
-            """
+        async def _generation_task(request: "TracedRequest"):
+            """Send generation chunks and report handled errors on the originating request."""
             nonlocal accumulated_tool_calls, messages
-            req_id = get_request_id()
+            req_id = request.request_id
             t0 = time.monotonic()
             try:
                 # Step 0: Tool-result rails. Client/agent harness executes tool calls and sends
@@ -1865,8 +1776,7 @@ class IORails(BaseGuardrails):
                 tool_result = await self.rails_manager.are_tool_results_safe(messages, enabled=tool_result_enabled)
                 if not tool_result.is_safe:
                     log.info("[%s] Tool result blocked: %s", req_id, display_reason(tool_result))
-                    if self._metrics_enabled:
-                        record_request_blocked(RailDirection.INPUT)
+                    self._telemetry.blocked(RailDirection.INPUT)
                     await streaming_handler.push_chunk(
                         self._guardrails_violation_payload(
                             f"Blocked by tool result rails: {client_reason(tool_result)}", "tool_result_rails"
@@ -1880,8 +1790,7 @@ class IORails(BaseGuardrails):
                 input_result = await self.rails_manager.is_input_safe(messages, enabled=input_enabled)
                 if not input_result.is_safe:
                     log.info("[%s] Input blocked: %s", req_id, display_reason(input_result))
-                    if self._metrics_enabled:
-                        record_request_blocked(RailDirection.INPUT)
+                    self._telemetry.blocked(RailDirection.INPUT)
                     # The request span records ``conversation`` once the stream ends, so a mask applied
                     # ahead of the block has to reach it before the caller can see the stream close.
                     messages = _apply_input_rewrite_before_block(messages, input_result)
@@ -1953,16 +1862,7 @@ class IORails(BaseGuardrails):
                     elapsed_ms,
                     exc_info=True,
                 )
-                # Mark the request span ERROR; record_span_error no-ops when
-                # request_span is None (tracing disabled), so no extra guard
-                # is needed and there's no ambient-context lookup to worry about.
-                record_span_error(request_span, e)
-                # Bump guardrails.requests.errors explicitly: the exception is
-                # about to be swallowed (converted to an error-payload chunk),
-                # so request_metrics's except branch never fires for the
-                # streaming path.
-                if self._metrics_enabled:
-                    record_request_error(e)
+                self._telemetry.stream_failed(request, e)
                 error_payload = build_streaming_error_payload(e)
                 await streaming_handler.push_chunk(error_payload)
                 await streaming_handler.push_chunk(END_OF_STREAM)  # type: ignore[arg-type]
@@ -1986,137 +1886,125 @@ class IORails(BaseGuardrails):
             # non-streaming path (excludes one-time engine startup cost).
             await self.start()
 
-            metrics_ctx = request_metrics() if self._metrics_enabled else nullcontext()
-            with metrics_ctx:
+            with self._telemetry.measure_request():
                 # Non-blocking acquire; raises immediately if all slots are taken.
                 # locked() returns True when the semaphore value is 0.  Because there
                 # is no await between the check and acquire(), no other coroutine can
                 # interleave in asyncio's cooperative model, so this is race-free.
                 if self._stream_semaphore.locked():
-                    if self._metrics_enabled:
-                        record_stream_rejected()
+                    self._telemetry.stream_rejected()
                     raise StreamingCapacityExceededError(
                         f"Streaming concurrency limit of {STREAM_MAX_CONCURRENCY} reached"
                     )
                 await self._stream_semaphore.acquire()
 
-                tracer = self._tracer if self._tracing_enabled else None
-                # Track this stream as active while it holds the semaphore
-                # permit; the CM decrements in its finally, just before the
-                # outer ``semaphore.release()`` below.
-                stream_active_ctx = stream_active_metric() if self._metrics_enabled else nullcontext()
                 try:
-                    with stream_active_ctx:
-                        # traced_request is entered inside the async generator so the
-                        # request span is the current OTEL context when create_task()
-                        # below snapshots contextvars — that's what makes rail / LLM
-                        # spans raised inside _generation_task attach as children.
-                        with traced_request(tracer) as (request_span, req_id):
-                            t0 = time.monotonic()
-                            # Accumulate chunks the consumer actually receives.
-                            # Declared outside the try so the outer finally can
-                            # always reference it, even if the try body raises
-                            # before any chunk is yielded.  Captured at stream end
-                            # on the request span so we record exactly what reached
-                            # the caller (including any output-rails error JSON
-                            # injected on block).
-                            delivered: list[str] = []
-                            # Set if an error / guardrails-violation payload reaches
-                            # the consumer, so the terminal tool-call chunk is
-                            # suppressed (never surface tool calls after a failure/block).
-                            error_emitted = False
+                    # Enter in the iterator so the producer task inherits the request span and ID.
+                    with self._telemetry.execution(streaming=True) as request:
+                        req_id = request.request_id
+                        t0 = time.monotonic()
+                        # Accumulate chunks the consumer actually receives.
+                        # Declared outside the try so the outer finally can
+                        # always reference it, even if the try body raises
+                        # before any chunk is yielded.  Captured at stream end
+                        # on the request span so we record exactly what reached
+                        # the caller (including any output-rails error JSON
+                        # injected on block).
+                        delivered: list[str] = []
+                        # Set if an error / guardrails-violation payload reaches
+                        # the consumer, so the terminal tool-call chunk is
+                        # suppressed (never surface tool calls after a failure/block).
+                        error_emitted = False
+                        try:
+                            log.info("[%s] stream_async called", req_id)
+                            log.debug("[%s] stream_async messages=%s", req_id, truncate(messages))
+
+                            task = asyncio.create_task(_generation_task(request))
                             try:
-                                log.info("[%s] stream_async called", req_id)
-                                log.debug("[%s] stream_async messages=%s", req_id, truncate(messages))
-
-                                task = asyncio.create_task(_generation_task(request_span))
-                                try:
-                                    # Determine base iterator: with or without output rails
-                                    if self._has_streaming_output_rails:
-                                        base_iterator = self._run_output_rails_in_streaming(
-                                            streaming_handler=streaming_handler,
-                                            conversation=conversation,
-                                            enabled=output_enabled,
-                                            include_metadata=include_metadata,
-                                        )
-                                    else:
-                                        base_iterator = streaming_handler
-
-                                    async for chunk in base_iterator:
-                                        if chunk is not None:
-                                            if _is_stream_error_chunk(chunk):
-                                                error_emitted = True
-                                            if self._content_capture_enabled:
-                                                # Plain strings are the normal path.
-                                                # Dicts arrive when include_metadata=True;
-                                                # skip empty-string text fields so
-                                                # metadata-only frames don't pollute
-                                                # the captured output.
-                                                if isinstance(chunk, str):
-                                                    delivered.append(chunk)
-                                                elif isinstance(chunk, dict):
-                                                    text = chunk.get("text")
-                                                    if isinstance(text, str) and text:
-                                                        delivered.append(text)
-                                            yield chunk
-                                    # Emit assembled tool calls as the terminal chunk once
-                                    # text + output rails finish, but only on a clean stream:
-                                    # suppress after an error/guardrails block so the caller
-                                    # never receives a tool call following a failure.
-                                    if accumulated_tool_calls and not error_emitted:
-                                        # ToolCallRail checks tool calls from the main LLM (OUTPUT)
-                                        tool_call = await self.rails_manager.are_tool_calls_safe(
-                                            accumulated_tool_calls, llm_kwargs, enabled=tool_call_enabled
-                                        )
-                                        if not tool_call.is_safe:
-                                            log.info(
-                                                "[%s] Streamed tool call blocked: %s",
-                                                req_id,
-                                                display_reason(tool_call),
-                                            )
-                                            if self._metrics_enabled:
-                                                record_request_blocked(RailDirection.OUTPUT)
-                                            violation = self._guardrails_violation_payload(
-                                                f"Blocked by tool call rails: {client_reason(tool_call)}",
-                                                "tool_call_rails",
-                                            )
-                                            if self._content_capture_enabled:
-                                                delivered.append(violation)
-                                            yield _frame_for_stream(violation, include_metadata)
-                                        else:
-                                            if self._content_capture_enabled:
-                                                delivered.append(
-                                                    json.dumps(
-                                                        {"tool_calls": _serialize_tool_calls(accumulated_tool_calls)}
-                                                    )
-                                                )
-                                            yield ToolCallChunk(accumulated_tool_calls)
-                                finally:
-                                    if not task.done():
-                                        task.cancel()
-                                    with suppress(asyncio.CancelledError):
-                                        await task
-                            except Exception:
-                                elapsed_ms = (time.monotonic() - t0) * 1000
-                                log.error("[%s] stream_async failed time=%.1fms", req_id, elapsed_ms, exc_info=True)
-                                raise
-                            finally:
-                                elapsed_ms = (time.monotonic() - t0) * 1000
-                                log.info("[%s] stream_async completed time=%.1fms", req_id, elapsed_ms)
-                                # Capture input + accumulated output onto the request
-                                # span before it closes.  Always runs (normal exit,
-                                # error, or consumer cancellation) so an errored
-                                # stream still records whatever reached the caller.
-                                # Empty `delivered` -> output_text=None so we don't
-                                # falsely claim an "" assistant message was produced.
-                                # Text a configured mask never decided on is withheld.
-                                if self._content_capture_enabled:
-                                    output_text = "".join(delivered) if delivered else None
-                                    set_request_content(
-                                        request_span,
-                                        _generation_input_for_capture(conversation),
-                                        _generation_output_for_capture(conversation, output_text),
+                                # Determine base iterator: with or without output rails
+                                if self._has_streaming_output_rails:
+                                    base_iterator = self._run_output_rails_in_streaming(
+                                        streaming_handler=streaming_handler,
+                                        conversation=conversation,
+                                        enabled=output_enabled,
+                                        include_metadata=include_metadata,
                                     )
+                                else:
+                                    base_iterator = streaming_handler
+
+                                async for chunk in base_iterator:
+                                    if chunk is not None:
+                                        if _is_stream_error_chunk(chunk):
+                                            error_emitted = True
+                                        if self._telemetry.content_capture_enabled:
+                                            # Plain strings are the normal path.
+                                            # Dicts arrive when include_metadata=True;
+                                            # skip empty-string text fields so
+                                            # metadata-only frames don't pollute
+                                            # the captured output.
+                                            if isinstance(chunk, str):
+                                                delivered.append(chunk)
+                                            elif isinstance(chunk, dict):
+                                                text = chunk.get("text")
+                                                if isinstance(text, str) and text:
+                                                    delivered.append(text)
+                                        yield chunk
+                                # Emit assembled tool calls as the terminal chunk once
+                                # text + output rails finish, but only on a clean stream:
+                                # suppress after an error/guardrails block so the caller
+                                # never receives a tool call following a failure.
+                                if accumulated_tool_calls and not error_emitted:
+                                    # ToolCallRail checks tool calls from the main LLM (OUTPUT)
+                                    tool_call = await self.rails_manager.are_tool_calls_safe(
+                                        accumulated_tool_calls, llm_kwargs, enabled=tool_call_enabled
+                                    )
+                                    if not tool_call.is_safe:
+                                        log.info(
+                                            "[%s] Streamed tool call blocked: %s",
+                                            req_id,
+                                            display_reason(tool_call),
+                                        )
+                                        self._telemetry.blocked(RailDirection.OUTPUT)
+                                        violation = self._guardrails_violation_payload(
+                                            f"Blocked by tool call rails: {client_reason(tool_call)}",
+                                            "tool_call_rails",
+                                        )
+                                        if self._telemetry.content_capture_enabled:
+                                            delivered.append(violation)
+                                        yield _frame_for_stream(violation, include_metadata)
+                                    else:
+                                        if self._telemetry.content_capture_enabled:
+                                            delivered.append(
+                                                json.dumps(
+                                                    {"tool_calls": _serialize_tool_calls(accumulated_tool_calls)}
+                                                )
+                                            )
+                                        yield ToolCallChunk(accumulated_tool_calls)
+                            finally:
+                                if not task.done():
+                                    task.cancel()
+                                with suppress(asyncio.CancelledError):
+                                    await task
+                        except Exception:
+                            elapsed_ms = (time.monotonic() - t0) * 1000
+                            log.error("[%s] stream_async failed time=%.1fms", req_id, elapsed_ms, exc_info=True)
+                            raise
+                        finally:
+                            elapsed_ms = (time.monotonic() - t0) * 1000
+                            log.info("[%s] stream_async completed time=%.1fms", req_id, elapsed_ms)
+                            # Capture input + accumulated output onto the request
+                            # span before it closes.  Always runs (normal exit,
+                            # error, or consumer cancellation) so an errored
+                            # stream still records whatever reached the caller.
+                            # Empty `delivered` -> output_text=None so we don't
+                            # falsely claim an "" assistant message was produced.
+                            # Text a configured mask never decided on is withheld.
+                            if self._telemetry.content_capture_enabled:
+                                output_text = "".join(delivered) if delivered else None
+                                request.capture_content(
+                                    _generation_input_for_capture(conversation),
+                                    _generation_output_for_capture(conversation, output_text),
+                                )
                 finally:
                     self._stream_semaphore.release()
 
@@ -2179,8 +2067,7 @@ class IORails(BaseGuardrails):
             )
             if not output_result.is_safe:
                 log.info("[%s] Output blocked: %s", req_id, display_reason(output_result))
-                if self._metrics_enabled:
-                    record_request_blocked(RailDirection.OUTPUT)
+                self._telemetry.blocked(RailDirection.OUTPUT)
                 violation = self._guardrails_violation_payload(
                     f"Blocked by output rails: {client_reason(output_result)}", "output_rails"
                 )
