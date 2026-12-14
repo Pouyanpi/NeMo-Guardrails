@@ -293,15 +293,17 @@ class CompiledRail:
     ) -> dict[str, Any]:
         """Assemble the action's arguments from its declared parameters and the manifest."""
         context = _request_context(messages, bot_response, tool_call, tool_result, tool_definition)
-        kwargs = {name: value for name, value in self._request_dependencies(messages).items() if name in self._accepted}
+        kwargs = {name: value for name, value in self._request_dependencies().items() if name in self._accepted}
+        if "events" in self._accepted:
+            kwargs["events"] = messages_to_events(messages)
         for bound in self._bound:
             kwargs[bound.action_param] = bound.value
         for context_bound in self._context_bound:
             kwargs[context_bound.action_param] = context[context_bound.key]
         return kwargs
 
-    def _request_dependencies(self, messages: LLMMessages) -> dict[str, Any]:
-        """Every value injectable by parameter name; the caller filters against the signature."""
+    def _request_dependencies(self) -> dict[str, Any]:
+        """Engine dependencies injectable by parameter name."""
         return {
             "llms": self._deps.llms,
             "decision_models": self._deps.decision_models,
@@ -310,7 +312,6 @@ class CompiledRail:
             "config": self._deps.config,
             "http_client": self._deps.http_client,
             "model_caches": self._deps.model_caches,
-            "events": messages_to_events(messages),
         }
 
 

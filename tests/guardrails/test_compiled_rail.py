@@ -1021,6 +1021,10 @@ class TestDependencyInjection:
             return RailOutcome.allow()
 
         monkeypatch.setattr(TOPIC_SAFETY_ACTION, narrow_action)
+        monkeypatch.setattr(
+            "nemoguardrails.guardrails.compiled_rail.messages_to_events",
+            lambda _: pytest.fail("An action without an events parameter requested legacy history"),
+        )
 
         outcome = await compile_rail(TOPIC_SAFETY_INPUT, RailDirection.INPUT, deps).run(USER_MESSAGES)
 
