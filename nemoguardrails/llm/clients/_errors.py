@@ -30,7 +30,6 @@ from nemoguardrails.exceptions import (
     LLMTimeoutError,
     LLMUnsupportedParamsError,
 )
-from nemoguardrails.types import StreamErrorFrame
 
 _CONTEXT_WINDOW_KEYWORDS = [
     "context length",
@@ -158,22 +157,6 @@ def build_error_payload(
     }
 
 
-# Values exposed in the public error envelope.
-GENERATION_ERROR_TYPE = "generation_error"
-DOWNSTREAM_ERROR_TYPE = "downstream_error"
-GUARDRAILS_VIOLATION_TYPE = "guardrails_violation"
-INTERNAL_ERROR_TYPE = "internal_error"
-
-STREAM_ERROR_TYPES = frozenset(
-    {
-        GENERATION_ERROR_TYPE,
-        DOWNSTREAM_ERROR_TYPE,
-        GUARDRAILS_VIOLATION_TYPE,
-        INTERNAL_ERROR_TYPE,
-    }
-)
-
-
 def as_client_error(exception: BaseException) -> Optional[LLMClientError]:
     """Return the underlying :class:`LLMClientError`, following nested ``inner_exception`` links."""
     # Custom model wrappers can nest domain exceptions. Guard cycles while preserving
@@ -202,38 +185,6 @@ def client_facing_message(exception: BaseException) -> str:
     if isinstance(inner, (BaseException, str)):
         return str(inner)
     return str(exception)
-
-
-def build_streaming_error_payload(exception: BaseException) -> StreamErrorFrame:
-    """Build the JSON error chunk pushed into a stream when generation fails.
-
-    Shared by both streaming backends so they emit the same envelope. A carried
-    HTTP status marks a downstream failure. Generation failures retain the
-    provider code when available.
-    """
-    from nemoguardrails.utils import extract_error_json
-
-    status = getattr(exception, "status", None)
-    raw_message = client_facing_message(exception)
-    extracted = extract_error_json(raw_message)
-    inner = extracted.get("error") if isinstance(extracted, dict) else None
-
-    if isinstance(inner, dict):
-        message = inner.get("message") or raw_message
-        provider_code = inner.get("code")
-    else:
-        message = inner if isinstance(inner, str) and inner else raw_message
-        provider_code = None
-
-    if status is not None:
-        status = normalize_error_status(status)
-        error_type = DOWNSTREAM_ERROR_TYPE
-        code: Union[str, int, None] = status
-    else:
-        error_type = GENERATION_ERROR_TYPE
-        code = provider_code if provider_code is not None else "generation_failed"
-
-    return StreamErrorFrame.from_payload(build_error_payload(message, status=status, error_type=error_type, code=code))
 
 
 def _parse_retry_after_value(value: Any) -> Optional[float]:

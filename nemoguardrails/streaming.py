@@ -19,8 +19,8 @@ import warnings
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from nemoguardrails.exceptions import StreamingNotSupportedError
-from nemoguardrails.types import StreamErrorFrame, ToolCallChunk, ToolCallDeltaChunk
-from nemoguardrails.utils import new_uuid
+from nemoguardrails.types import LLMResponseChunk, StreamErrorFrame, ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.utils import extract_error_json, new_uuid
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +31,68 @@ class _EndOfStream:
 
 # sentinel object to indicate end of stream
 END_OF_STREAM = _EndOfStream()
+
+
+# Values exposed in the public error envelope.
+GENERATION_ERROR_TYPE = "generation_error"
+DOWNSTREAM_ERROR_TYPE = "downstream_error"
+GUARDRAILS_VIOLATION_TYPE = "guardrails_violation"
+INTERNAL_ERROR_TYPE = "internal_error"
+
+STREAM_ERROR_TYPES = frozenset(
+    {
+        GENERATION_ERROR_TYPE,
+        DOWNSTREAM_ERROR_TYPE,
+        GUARDRAILS_VIOLATION_TYPE,
+        INTERNAL_ERROR_TYPE,
+    }
+)
+
+
+def build_streaming_error_payload(exception: BaseException) -> StreamErrorFrame:
+    """Build the JSON error chunk pushed into a stream when generation fails.
+
+    Shared by both streaming backends so they emit the same envelope. A carried
+    HTTP status marks a downstream failure. Generation failures retain the
+    provider code when available.
+    """
+    from nemoguardrails.llm.clients._errors import build_error_payload, client_facing_message, normalize_error_status
+
+    status = getattr(exception, "status", None)
+    raw_message = client_facing_message(exception)
+    extracted = extract_error_json(raw_message)
+    inner = extracted.get("error") if isinstance(extracted, dict) else None
+
+    if isinstance(inner, dict):
+        message = inner.get("message") or raw_message
+        provider_code = inner.get("code")
+    else:
+        message = inner if isinstance(inner, str) and inner else raw_message
+        provider_code = None
+
+    if status is not None:
+        status = normalize_error_status(status)
+        error_type = DOWNSTREAM_ERROR_TYPE
+        code: Union[str, int, None] = status
+    else:
+        error_type = GENERATION_ERROR_TYPE
+        code = provider_code if provider_code is not None else "generation_failed"
+
+    return StreamErrorFrame.from_payload(build_error_payload(message, status=status, error_type=error_type, code=code))
+
+
+def stream_chunk_metadata(chunk: LLMResponseChunk) -> Optional[Dict[str, Any]]:
+    """Select provider metadata and token counts for a public stream frame."""
+    metadata: Dict[str, Any] = {}
+    if chunk.provider_metadata:
+        metadata["provider_metadata"] = chunk.provider_metadata
+    if chunk.usage:
+        metadata["usage"] = {
+            "input_tokens": chunk.usage.input_tokens,
+            "output_tokens": chunk.usage.output_tokens,
+            "total_tokens": chunk.usage.total_tokens,
+        }
+    return metadata if metadata else None
 
 
 class StreamingHandler(AsyncIterator):
@@ -410,6 +472,10 @@ class StreamingHandler(AsyncIterator):
 
             await self._process(self.current_chunk)
             self.current_chunk = ""
+
+    async def fail(self, exception: BaseException) -> None:
+        """Terminate the stream with a client-facing error frame."""
+        await self.push_chunk(build_streaming_error_payload(exception))
 
     async def finish(self):
         """Signal end of stream."""

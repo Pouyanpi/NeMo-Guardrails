@@ -82,8 +82,6 @@ from nemoguardrails.guardrails.telemetry import (
     traced_request,
 )
 from nemoguardrails.guardrails.tool_parsing import parse_tool_definitions
-from nemoguardrails.llm.call import stream_chunk_metadata
-from nemoguardrails.llm.clients._errors import build_streaming_error_payload
 from nemoguardrails.llm.models.resources import resolve_model_resources
 from nemoguardrails.llm.taskmanager import LLMTaskManager
 from nemoguardrails.logging.explain import LLMCallInfo
@@ -103,7 +101,7 @@ from nemoguardrails.rails.llm.options import (
     RailStatus,
     RailType,
 )
-from nemoguardrails.streaming import END_OF_STREAM, StreamingHandler
+from nemoguardrails.streaming import END_OF_STREAM, StreamingHandler, stream_chunk_metadata
 from nemoguardrails.tracing.constants import GuardrailsAttributes
 from nemoguardrails.types import LLMModel, LLMResponse, LLMResponseChunk, StreamErrorFrame, ToolCall, ToolCallChunk
 
@@ -1932,7 +1930,7 @@ class IORails(BaseGuardrails):
                 # streaming path.
                 if self._metrics_enabled:
                     record_request_error(e)
-                await streaming_handler.push_chunk(build_streaming_error_payload(e))
+                await streaming_handler.fail(e)
             finally:
                 elapsed_ms = (time.monotonic() - t0) * 1000
                 log.info("[%s] generation task completed time=%.1fms", req_id, elapsed_ms)

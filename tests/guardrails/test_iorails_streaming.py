@@ -34,9 +34,9 @@ from nemoguardrails.guardrails.iorails import (
     _TurnConversation,
 )
 from nemoguardrails.guardrails.rail_guard import rail_error_outcome
-from nemoguardrails.llm.clients._errors import build_streaming_error_payload
 from nemoguardrails.rails.llm.config import RailsConfig
 from nemoguardrails.rails.llm.options import GenerationOptions
+from nemoguardrails.streaming import build_streaming_error_payload
 from nemoguardrails.types import LLMResponseChunk, ToolCall, ToolCallChunk, ToolCallFunction, UsageInfo
 from tests.guardrails.async_helpers import started_iorails
 from tests.guardrails.model_helpers import mock_model_http_client

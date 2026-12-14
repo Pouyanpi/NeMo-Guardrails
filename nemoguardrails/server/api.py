@@ -53,9 +53,7 @@ from nemoguardrails.guardrails.iorails import IORails
 from nemoguardrails.http.errors import HTTPClientError
 from nemoguardrails.llm.call import _prepend_think_tags
 from nemoguardrails.llm.clients._errors import (
-    STREAM_ERROR_TYPES,
     build_error_payload,
-    build_streaming_error_payload,
     normalize_error_status,
 )
 from nemoguardrails.llm.models.initializer import ModelInitializationError
@@ -96,6 +94,7 @@ from nemoguardrails.server.schemas.utils import (
     resolve_tool_calls,
     warn_if_thread_history_invalid_for_tool_use,
 )
+from nemoguardrails.streaming import STREAM_ERROR_TYPES, build_streaming_error_payload
 from nemoguardrails.types import StreamErrorFrame, ToolCallChunk, ToolCallDeltaChunk
 
 try:

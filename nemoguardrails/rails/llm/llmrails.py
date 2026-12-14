@@ -76,7 +76,6 @@ from nemoguardrails.exceptions import (
     StreamingNotSupportedError,
 )
 from nemoguardrails.kb.kb import KnowledgeBase
-from nemoguardrails.llm.clients._errors import build_streaming_error_payload
 from nemoguardrails.llm.models.resources import (
     build_model_resources,
     resolve_model_resources,
@@ -1005,7 +1004,7 @@ class LLMRails(BaseGuardrails):
                 log.error("Error in generate_async: %s", e, exc_info=True)
                 streaming_handler = streaming_handler_var.get()
                 if streaming_handler:
-                    await streaming_handler.push_chunk(build_streaming_error_payload(e))
+                    await streaming_handler.fail(e)
                 # Re-raise the exact exception
                 raise
         else:
@@ -1405,7 +1404,7 @@ class LLMRails(BaseGuardrails):
                 # If an exception occurs during generation, push it to the streaming handler as a json string
                 # This ensures the streaming pipeline is properly terminated
                 log.error(f"Error in generation task: {e}", exc_info=True)
-                await streaming_handler.push_chunk(build_streaming_error_payload(e))
+                await streaming_handler.fail(e)
 
         task = asyncio.create_task(_generation_task())
 
