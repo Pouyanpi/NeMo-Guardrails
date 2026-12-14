@@ -37,10 +37,10 @@ from nemoguardrails.exceptions import (
 from nemoguardrails.http.errors import HTTPStatusError
 from nemoguardrails.http.types import HTTPResponse
 from nemoguardrails.llm.call import _extract_http_status, _raise_llm_call_exception
-from nemoguardrails.llm.clients._errors import build_streaming_error_payload
 from nemoguardrails.llm.models.initializer import ModelInitializationError
 from nemoguardrails.server import api
 from nemoguardrails.server.api import ChunkError, process_chunk
+from nemoguardrails.streaming import build_streaming_error_payload
 
 # ---------------------------------------------------------------------------
 # 1. _extract_http_status

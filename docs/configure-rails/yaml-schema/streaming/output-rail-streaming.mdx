@@ -276,6 +276,10 @@ Treat a `rail_execution_failure` error like a block, because the chunk was never
 With `stream_first: False`, the client never receives that chunk.
 With `stream_first: True`, the client has already received it, as with a blocked chunk.
 
+In Python, use `isinstance(chunk, StreamErrorFrame)` with `StreamErrorFrame` imported from `nemoguardrails.types` to identify a runtime error in a text stream. The frame is a string containing the JSON error envelope. Model-generated JSON with the same fields remains ordinary text and goes through the configured output rails.
+
+If you supply a custom Python stream to the server, use `StreamErrorFrame.from_payload(envelope)` or yield a structured error dictionary to signal a terminal error.
+
 ---
 
 ## Python API

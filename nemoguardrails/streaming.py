@@ -19,8 +19,8 @@ import warnings
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from nemoguardrails.exceptions import StreamingNotSupportedError
-from nemoguardrails.types import ToolCallChunk, ToolCallDeltaChunk
-from nemoguardrails.utils import new_uuid
+from nemoguardrails.types import LLMResponseChunk, StreamErrorFrame, ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.utils import extract_error_json, new_uuid
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +31,68 @@ class _EndOfStream:
 
 # sentinel object to indicate end of stream
 END_OF_STREAM = _EndOfStream()
+
+
+# Values exposed in the public error envelope.
+GENERATION_ERROR_TYPE = "generation_error"
+DOWNSTREAM_ERROR_TYPE = "downstream_error"
+GUARDRAILS_VIOLATION_TYPE = "guardrails_violation"
+INTERNAL_ERROR_TYPE = "internal_error"
+
+STREAM_ERROR_TYPES = frozenset(
+    {
+        GENERATION_ERROR_TYPE,
+        DOWNSTREAM_ERROR_TYPE,
+        GUARDRAILS_VIOLATION_TYPE,
+        INTERNAL_ERROR_TYPE,
+    }
+)
+
+
+def build_streaming_error_payload(exception: BaseException) -> StreamErrorFrame:
+    """Build the JSON error chunk pushed into a stream when generation fails.
+
+    Shared by both streaming backends so they emit the same envelope. A carried
+    HTTP status marks a downstream failure. Generation failures retain the
+    provider code when available.
+    """
+    from nemoguardrails.llm.clients._errors import build_error_payload, client_facing_message, normalize_error_status
+
+    status = getattr(exception, "status", None)
+    raw_message = client_facing_message(exception)
+    extracted = extract_error_json(raw_message)
+    inner = extracted.get("error") if isinstance(extracted, dict) else None
+
+    if isinstance(inner, dict):
+        message = inner.get("message") or raw_message
+        provider_code = inner.get("code")
+    else:
+        message = inner if isinstance(inner, str) and inner else raw_message
+        provider_code = None
+
+    if status is not None:
+        status = normalize_error_status(status)
+        error_type = DOWNSTREAM_ERROR_TYPE
+        code: Union[str, int, None] = status
+    else:
+        error_type = GENERATION_ERROR_TYPE
+        code = provider_code if provider_code is not None else "generation_failed"
+
+    return StreamErrorFrame.from_payload(build_error_payload(message, status=status, error_type=error_type, code=code))
+
+
+def stream_chunk_metadata(chunk: LLMResponseChunk) -> Optional[Dict[str, Any]]:
+    """Select provider metadata and token counts for a public stream frame."""
+    metadata: Dict[str, Any] = {}
+    if chunk.provider_metadata:
+        metadata["provider_metadata"] = chunk.provider_metadata
+    if chunk.usage:
+        metadata["usage"] = {
+            "input_tokens": chunk.usage.input_tokens,
+            "output_tokens": chunk.usage.output_tokens,
+            "total_tokens": chunk.usage.total_tokens,
+        }
+    return metadata if metadata else None
 
 
 class StreamingHandler(AsyncIterator):
@@ -287,25 +349,28 @@ class StreamingHandler(AsyncIterator):
                 # we only want to filter out empty strings that are created during suffix processing,
                 # not ones directly pushed by the user
                 if chunk is not None:
-                    if self.include_metadata and not isinstance(chunk, (ToolCallChunk, ToolCallDeltaChunk)):
-                        chunk_dict: Dict[str, Any] = {"text": chunk if chunk is not END_OF_STREAM else END_OF_STREAM}
-                        if chunk is END_OF_STREAM:
-                            metadata = self.current_metadata.copy() if self.current_metadata else {}
-                            metadata.setdefault("response_metadata", None)
-                            metadata.setdefault("usage_metadata", None)
-                            chunk_dict["metadata"] = metadata
-                        elif self.current_metadata:
-                            chunk_dict["metadata"] = self.current_metadata.copy()
-                        await self.queue.put(chunk_dict)
-                        if chunk is not END_OF_STREAM and "usage" in chunk_dict.get("metadata", {}):
-                            self.current_metadata.pop("usage", None)
-                    else:
-                        await self.queue.put(chunk)
+                    await self._enqueue(chunk)
 
                     # If the chunk is the special end of stream marker, mark the stream as finished.
                     if chunk is END_OF_STREAM:
                         self.streaming_finished_event.set()
                         self.top_k_nonempty_lines_event.set()
+
+    async def _enqueue(self, chunk: Union[str, ToolCallChunk, ToolCallDeltaChunk, _EndOfStream]) -> None:
+        if self.include_metadata and not isinstance(chunk, (ToolCallChunk, ToolCallDeltaChunk)):
+            chunk_dict: Dict[str, Any] = {"text": chunk}
+            if chunk is END_OF_STREAM:
+                metadata = self.current_metadata.copy() if self.current_metadata else {}
+                metadata.setdefault("response_metadata", None)
+                metadata.setdefault("usage_metadata", None)
+                chunk_dict["metadata"] = metadata
+            elif self.current_metadata:
+                chunk_dict["metadata"] = self.current_metadata.copy()
+            await self.queue.put(chunk_dict)
+            if chunk is not END_OF_STREAM and "usage" in chunk_dict.get("metadata", {}):
+                self.current_metadata.pop("usage", None)
+        else:
+            await self.queue.put(chunk)
 
     async def push_chunk(
         self,
@@ -315,7 +380,7 @@ class StreamingHandler(AsyncIterator):
         """Push text or a structured tool-call event to the stream.
 
         Args:
-            chunk: Text, completed tool calls, tool-call deltas, None, or the END_OF_STREAM sentinel.
+            chunk: Text, a terminal StreamErrorFrame, tool calls or deltas, None, or END_OF_STREAM.
             metadata: Optional metadata about the generation.
         """
         if chunk is None:
@@ -336,6 +401,16 @@ class StreamingHandler(AsyncIterator):
 
         if self.include_metadata and metadata:
             self.current_metadata.update(metadata)
+
+        if isinstance(chunk, StreamErrorFrame):
+            if self.pipe_to:
+                await self.pipe_to.push_chunk(chunk, metadata)
+            else:
+                await self._enqueue(chunk)
+                await self._enqueue(END_OF_STREAM)
+            self.streaming_finished_event.set()
+            self.top_k_nonempty_lines_event.set()
+            return
 
         if isinstance(chunk, (ToolCallChunk, ToolCallDeltaChunk)):
             await self._flush_current_chunk()
@@ -397,6 +472,10 @@ class StreamingHandler(AsyncIterator):
 
             await self._process(self.current_chunk)
             self.current_chunk = ""
+
+    async def fail(self, exception: BaseException) -> None:
+        """Terminate the stream with a client-facing error frame."""
+        await self.push_chunk(build_streaming_error_payload(exception))
 
     async def finish(self):
         """Signal end of stream."""

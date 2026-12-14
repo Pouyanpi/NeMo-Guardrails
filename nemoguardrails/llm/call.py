@@ -31,7 +31,7 @@ helpers in :mod:`nemoguardrails.actions.llm.utils`.
 
 import logging
 import re
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, NoReturn, Optional, Union, cast
+from typing import Any, Awaitable, Callable, Dict, List, NoReturn, Optional, Union, cast
 
 from nemoguardrails.context import (
     llm_call_info_var,
@@ -44,6 +44,7 @@ from nemoguardrails.exceptions import LLMCallException, LLMClientError
 from nemoguardrails.guardrails.guardrails_types import NO_REQUEST_ID, get_request_id, truncate
 from nemoguardrails.logging.explain import LLMCallInfo
 from nemoguardrails.logging.llm_tracker import track_llm_call
+from nemoguardrails.streaming import StreamingHandler, stream_chunk_metadata
 from nemoguardrails.types import (
     ChatMessage,
     LLMModel,
@@ -54,9 +55,6 @@ from nemoguardrails.types import (
     ToolCallDeltaChunk,
     UsageInfo,
 )
-
-if TYPE_CHECKING:
-    from nemoguardrails.streaming import StreamingHandler
 
 logger = logging.getLogger(__name__)
 
@@ -248,24 +246,6 @@ async def _stream_llm_call(
                 if not failed:
                     _raise_llm_call_exception(exc, model)
                 logger.warning("Failed to close an interrupted model stream", exc_info=True)
-
-
-def stream_chunk_metadata(chunk: LLMResponseChunk) -> Optional[Dict[str, Any]]:
-    # This feeds handler.push_chunk() for the StreamingHandler consumer path
-    # (API responses, output rails). Separate from the field accumulation in
-    # _stream_llm_call which builds the returned LLMResponse for the pipeline.
-    # TODO(Pouyanpi): consider pushing tool_calls and reasoning through the handler too,
-    # so output rails and streaming consumers can see them in real-time.
-    metadata: Dict[str, Any] = {}
-    if chunk.provider_metadata:
-        metadata["provider_metadata"] = chunk.provider_metadata
-    if chunk.usage:
-        metadata["usage"] = {
-            "input_tokens": chunk.usage.input_tokens,
-            "output_tokens": chunk.usage.output_tokens,
-            "total_tokens": chunk.usage.total_tokens,
-        }
-    return metadata if metadata else None
 
 
 def _setup_llm_call_info(model: LLMModel, model_name: Optional[str], model_provider: Optional[str]) -> None:

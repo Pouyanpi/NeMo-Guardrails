@@ -18,7 +18,6 @@
 import asyncio
 import importlib.util
 import inspect
-import json
 import logging
 import os
 import re
@@ -77,7 +76,6 @@ from nemoguardrails.exceptions import (
     StreamingNotSupportedError,
 )
 from nemoguardrails.kb.kb import KnowledgeBase
-from nemoguardrails.llm.clients._errors import build_streaming_error_payload
 from nemoguardrails.llm.models.resources import (
     build_model_resources,
     resolve_model_resources,
@@ -107,7 +105,7 @@ from nemoguardrails.rails.llm.utils import (
     get_history_cache_key,
 )
 from nemoguardrails.streaming import END_OF_STREAM, StreamingHandler
-from nemoguardrails.types import LLMModel, ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.types import LLMModel, StreamErrorFrame, ToolCallChunk, ToolCallDeltaChunk
 from nemoguardrails.utils import (
     get_or_create_event_loop,
     new_event_dict,
@@ -1006,11 +1004,7 @@ class LLMRails(BaseGuardrails):
                 log.error("Error in generate_async: %s", e, exc_info=True)
                 streaming_handler = streaming_handler_var.get()
                 if streaming_handler:
-                    # Push an error chunk instead of None.
-                    error_payload: str = build_streaming_error_payload(e)
-                    await streaming_handler.push_chunk(error_payload)
-                    # push a termination signal
-                    await streaming_handler.push_chunk(END_OF_STREAM)
+                    await streaming_handler.fail(e)
                 # Re-raise the exact exception
                 raise
         else:
@@ -1410,9 +1404,7 @@ class LLMRails(BaseGuardrails):
                 # If an exception occurs during generation, push it to the streaming handler as a json string
                 # This ensures the streaming pipeline is properly terminated
                 log.error(f"Error in generation task: {e}", exc_info=True)
-                error_payload = build_streaming_error_payload(e)
-                await streaming_handler.push_chunk(error_payload)
-                await streaming_handler.push_chunk(END_OF_STREAM)
+                await streaming_handler.fail(e)
 
         task = asyncio.create_task(_generation_task())
 
@@ -1975,19 +1967,11 @@ class LLMRails(BaseGuardrails):
 
         async for chunk_batch in buffer_strategy(streaming_handler):
             user_output_chunks = chunk_batch.user_output_chunks
-            # format processing_context for output rails processing (needs full context)
+            error = chunk_batch.terminal_error
+            if error is not None:
+                yield error
+                return
             bot_response_chunk = buffer_strategy.format_chunks(chunk_batch.processing_context)
-
-            # check if user_output_chunks is a list of individual chunks
-            # or if it's a JSON string, by convention this means an error occurred and the error dict is stored as a JSON
-            if not isinstance(user_output_chunks, list):
-                try:
-                    json.loads(user_output_chunks)
-                    yield user_output_chunks
-                    return
-                except (json.JSONDecodeError, TypeError):
-                    # if it's not JSON, treat it as empty list
-                    user_output_chunks = []
 
             if stream_first:
                 # yield the individual chunks directly from the buffer strategy
@@ -2058,9 +2042,9 @@ def _parallel_rails_failure_frame(error_message: str) -> str:
     return _internal_error_frame(_PARALLEL_OUTPUT_RAILS_PARAM, f"Internal error in output rails: {error_message}")
 
 
-def _internal_error_frame(param: str, message: str) -> str:
+def _internal_error_frame(param: str, message: str) -> StreamErrorFrame:
     """The `rail_execution_failure` streaming error frame with the given *param* and *message*."""
-    return json.dumps(
+    return StreamErrorFrame.from_payload(
         {
             "error": {
                 "message": message,
@@ -2072,10 +2056,9 @@ def _internal_error_frame(param: str, message: str) -> str:
     )
 
 
-def _content_blocked_frame(flow_id: str) -> str:
+def _content_blocked_frame(flow_id: str) -> StreamErrorFrame:
     """The streaming error frame that ends a stream because the *flow_id* output rail blocked it."""
-    # A plain JSON string, not SSE: the server detects it and converts it into an error for the client.
-    return json.dumps(
+    return StreamErrorFrame.from_payload(
         {
             "error": {
                 "message": f"Blocked by {flow_id} rails.",

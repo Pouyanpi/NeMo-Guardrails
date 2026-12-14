@@ -40,6 +40,7 @@ __all__ = [
     "LLMResponse",
     "LLMResponseChunk",
     "Role",
+    "StreamErrorFrame",
     "ToolCall",
     "ToolCallChunk",
     "ToolCallDelta",
@@ -81,6 +82,18 @@ class ToolCall:
                 "arguments": self.function.arguments,
             },
         }
+
+
+class StreamErrorFrame(str):
+    """A runtime failure carried as JSON text for the public streaming API.
+
+    The type identifies its origin in Python while preserving the serialized
+    error envelope consumed by SDK clients.
+    """
+
+    @classmethod
+    def from_payload(cls, payload: dict) -> "StreamErrorFrame":
+        return cls(json.dumps(payload))
 
 
 @dataclass

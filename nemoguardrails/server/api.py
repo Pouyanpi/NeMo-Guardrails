@@ -53,9 +53,7 @@ from nemoguardrails.guardrails.iorails import IORails
 from nemoguardrails.http.errors import HTTPClientError
 from nemoguardrails.llm.call import _prepend_think_tags
 from nemoguardrails.llm.clients._errors import (
-    STREAM_ERROR_TYPES,
     build_error_payload,
-    build_streaming_error_payload,
     normalize_error_status,
 )
 from nemoguardrails.llm.models.initializer import ModelInitializationError
@@ -96,7 +94,8 @@ from nemoguardrails.server.schemas.utils import (
     resolve_tool_calls,
     warn_if_thread_history_invalid_for_tool_use,
 )
-from nemoguardrails.types import ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.streaming import STREAM_ERROR_TYPES, build_streaming_error_payload
+from nemoguardrails.types import StreamErrorFrame, ToolCallChunk, ToolCallDeltaChunk
 
 try:
     from chainlit.utils import mount_chainlit as _mount_chainlit
@@ -543,8 +542,6 @@ async def _get_rails(config_ids: List[str], model_name: Optional[str] = None) ->
 
 class ChunkErrorMetadata(BaseModel):
     message: str
-    # Only the internal stream markers count as a terminal error frame; see
-    # ChunkError below.
     type: str
     param: Optional[str] = None
     code: Union[str, int, None] = None
@@ -558,13 +555,7 @@ class ChunkErrorMetadata(BaseModel):
 
 
 class ChunkError(BaseModel):
-    """A terminal error frame pushed into the stream by the guardrails runtime.
-
-    ``type`` is restricted to the internal markers so that model output which
-    merely looks like an OpenAI error object is streamed on as ordinary content
-    rather than ending the stream. Without output rails nothing else inspects a
-    chunk before it reaches ``process_chunk``, so this is the last gate.
-    """
+    """Validated runtime error envelope for the HTTP and SSE responses."""
 
     error: ChunkErrorMetadata
 
@@ -615,38 +606,14 @@ async def _format_streaming_response(
 
 
 def process_chunk(chunk: Any) -> Union[Any, ChunkError, ToolCallChunk, ToolCallDeltaChunk]:
-    """
-    Processes a single chunk from the stream.
-
-    Args:
-        chunk: A single chunk from the stream (can be str, dict, or other type).
-        model: The model name (not used in processing but kept for signature consistency).
-
-    Returns:
-        A ChunkError instance for terminal errors, or the original text or structured event.
-    """
-    if isinstance(chunk, (ToolCallChunk, ToolCallDeltaChunk)):
-        return chunk
-
-    # Convert chunk to string for JSON parsing if needed
-    chunk_str = chunk if isinstance(chunk, str) else json.dumps(chunk) if isinstance(chunk, dict) else str(chunk)
-
+    """Read runtime error frames and structured error envelopes from stream adapters."""
     try:
-        validated_data = ChunkError.model_validate_json(chunk_str)
-        return validated_data  # Return the StreamingError instance directly
+        if isinstance(chunk, StreamErrorFrame):
+            return ChunkError.model_validate_json(chunk)
+        if isinstance(chunk, dict) and "error" in chunk:
+            return ChunkError.model_validate(chunk)
     except ValidationError:
-        # Not an error, just a normal token
         pass
-    except json.JSONDecodeError:
-        # Invalid JSON format, treat as normal token
-        pass
-    except Exception as e:
-        log.warning(
-            f"Unexpected error processing stream chunk: {type(e).__name__}: {str(e)}",
-            extra={"chunk": chunk_str},
-        )
-
-    # Return the original chunk
     return chunk
 
 

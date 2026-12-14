@@ -14,11 +14,11 @@
 # limitations under the License.
 
 from abc import ABC, abstractmethod
-from typing import AsyncGenerator, List, NamedTuple
+from typing import AsyncGenerator, List, NamedTuple, Optional
 
 from nemoguardrails.exceptions import StreamingNotSupportedError
 from nemoguardrails.rails.llm.config import OutputRailsStreamingConfig
-from nemoguardrails.types import ToolCallChunk, ToolCallDeltaChunk
+from nemoguardrails.types import StreamErrorFrame, ToolCallChunk, ToolCallDeltaChunk
 
 __all__ = ["ChunkBatch", "BufferStrategy", "RollingBuffer", "get_buffer_strategy"]
 
@@ -53,6 +53,11 @@ class ChunkBatch(NamedTuple):
 
     processing_context: List[str]
     user_output_chunks: List[str]
+
+    @property
+    def terminal_error(self) -> Optional[StreamErrorFrame]:
+        """The producer failure that ends this batch before output rails run."""
+        return next((chunk for chunk in self.user_output_chunks if isinstance(chunk, StreamErrorFrame)), None)
 
 
 class BufferStrategy(ABC):
@@ -298,6 +303,10 @@ class RollingBuffer(BufferStrategy):
 
             if isinstance(text, (ToolCallChunk, ToolCallDeltaChunk)):
                 raise StreamingNotSupportedError("Tool calls are not supported with output-rail streaming.")
+
+            if isinstance(text, StreamErrorFrame):
+                yield ChunkBatch(processing_context=[], user_output_chunks=[text])
+                return
 
             buffer.append(text)
             total_chunks += 1
