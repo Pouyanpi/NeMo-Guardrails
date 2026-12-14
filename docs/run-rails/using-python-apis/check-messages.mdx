@@ -124,7 +124,7 @@ This lets an agent harness validate the tool calls its model produced, and the t
 | Rail type | What the check validates |
 |---|---|
 | `RailType.TOOL_CALL` | The tool calls on the last assistant message. With `tool call validation` configured, each call must name a declared tool, and its arguments must match that tool's JSON Schema. |
-| `RailType.TOOL_RESULT` | Every `tool` message. Each result must link to exactly one earlier tool call by `tool_call_id`, must not name a different tool than that call, and must carry well-formed content. |
+| `RailType.TOOL_RESULT` | Every `tool` message. Each result must link to exactly one earlier tool call by a nonempty string `tool_call_id`, must not name a different tool than that call, and must carry well-formed content. |
 
 A tool check runs the rails that generation runs for the same direction: the global validator (`tool call validation` or `tool result validation`) and any `per_tool` rails.
 The global validator enforces the declared-tool allowlist and argument schemas for every call.
@@ -245,7 +245,7 @@ Switch on `violation_type`, which is a closed set, and never on the `reason` tex
 | `malformed_tool_call` | Call | The tool-call entry is not an object, has no `function` object, or has an `id`, `type`, or function name that is not a string. An empty function name counts as malformed |
 | `legacy_function_call` | Call | The last assistant message carries a legacy `function_call`, which tool rails do not validate |
 | `invalid_toolset` | Call | The declared tools cannot be used, for example because a tool is declared twice |
-| `missing_call_id` | Result | The result has no `tool_call_id` |
+| `missing_call_id` | Result | The result lacks a nonempty string `tool_call_id` |
 | `unknown_call_id` | Result | No earlier call in the same turn has the result's `tool_call_id` |
 | `duplicate_result` | Result | An earlier result already answers the same call |
 | `duplicate_prior_call_id` | Result | Several calls in a turn share an id, so that turn's results cannot be linked and are not checked further |

@@ -1428,8 +1428,8 @@ class TestParallelPerToolDispatch:
         resolve if both calls are in flight at once; under a sequential regression the
         second coroutine is never scheduled, so the wait times out and raises."""
 
-        async def stub(direction, flow, tool_call, tool_result=None, tool_definition=None, index=None):
-            name = tool_call.function.name
+        async def stub(direction, check):
+            name = check.tool_call.function.name
             started[name].set()
             other = "list_tables" if name == "run_sql" else "run_sql"
             await asyncio.wait_for(started[other].wait(), timeout=2)
@@ -1506,7 +1506,7 @@ class TestParallelPerToolDispatch:
         slots_full = asyncio.Event()
         release = asyncio.Event()
 
-        async def stub(direction, flow, tool_call, tool_result=None, tool_definition=None, index=None):
+        async def stub(direction, check):
             nonlocal in_flight, peak
             in_flight += 1
             peak = max(peak, in_flight)
@@ -1538,14 +1538,14 @@ class TestParallelPerToolDispatch:
         slots_full = asyncio.Event()
         never_set = asyncio.Event()
 
-        async def stub(direction, flow, tool_call, tool_result=None, tool_definition=None, index=None):
+        async def stub(direction, check):
             # call_0 blocks only once every slot is taken, so the remaining checks are still
             # waiting for one; the others hold their slots until the block cancels them.
             nonlocal in_flight
             in_flight += 1
             if in_flight == PER_TOOL_RAILS_MAX_CONCURRENCY:
                 slots_full.set()
-            if tool_call.id == "call_0":
+            if check.tool_call.id == "call_0":
                 await asyncio.wait_for(slots_full.wait(), timeout=2)
                 return RailResult.block(reason="unsafe")
             await asyncio.wait_for(never_set.wait(), timeout=2)
@@ -1635,9 +1635,9 @@ class TestPerToolRailsSequential:
         )
         created: list[str] = []
 
-        def stub(direction, flow, tool_call, tool_result=None, tool_definition=None, index=None):
-            created.append(tool_call.function.name)
-            return _coroutine_returning(results[tool_call.function.name])
+        def stub(direction, check):
+            created.append(check.tool_call.function.name)
+            return _coroutine_returning(results[check.tool_call.function.name])
 
         mgr._run_per_tool_rail = stub
         return mgr, created

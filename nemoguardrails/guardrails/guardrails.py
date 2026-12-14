@@ -148,7 +148,7 @@ class Guardrails(BaseGuardrails):
                 self._rails_engine = IORails(config, llm=llm)
                 self.use_iorails_engine = True
             else:
-                if config.rails.tool_call.per_tool or config.rails.tool_result.per_tool:
+                if _iorails_only_tool_settings(config):
                     raise ValueError(
                         f"IORails cannot be used: {fallback_reason}. Configured per-tool rails "
                         "(rails.tool_call.per_tool / rails.tool_result.per_tool) are IORails-only; "

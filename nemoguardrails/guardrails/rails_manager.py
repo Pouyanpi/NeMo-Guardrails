@@ -606,30 +606,7 @@ class RailsManager:
                         f"{index}:{flow}", flow, tool_call=tool_call, tool_definition=tool_definition, index=index
                     )
                 )
-        if not checks:
-            return global_result
-
-        if self.tool_call_parallel:
-            rails = {
-                check.key: self._run_per_tool_rail(
-                    SurfaceDirection.TOOL_CALL,
-                    check.flow,
-                    tool_call=check.tool_call,
-                    tool_result=check.tool_result,
-                    tool_definition=check.tool_definition,
-                    index=check.index,
-                )
-                for check in checks
-            }
-            per_tool_result = await self._run_rails_parallel(
-                rails, RailDirection.OUTPUT, max_concurrency=PER_TOOL_RAILS_MAX_CONCURRENCY
-            )
-        else:
-            per_tool_result = await self._run_per_tool_rails_sequential(checks, SurfaceDirection.TOOL_CALL)
-        combined_records = tuple(global_result.records) + tuple(per_tool_result.records)
-        if not per_tool_result.is_safe:
-            return replace(per_tool_result, records=combined_records)
-        return RailResult.allow(records=combined_records)
+        return await self._run_per_tool_checks(checks, SurfaceDirection.TOOL_CALL, global_result)
 
     def _offered_tools(self, model_type: Optional[str], llm_params: Optional[dict]) -> Toolset:
         """Merge request tools with the selected model defaults for generation."""
@@ -754,10 +731,9 @@ class RailsManager:
             # that may tolerate an orphan/unresolved result.
             return global_result
 
-        result_items = [(exchange, tool_result) for exchange in exchanges for tool_result in exchange.results]
+        result_items = (item for exchange in exchanges for item in exchange.linked_results())
         checks: list[_PerToolCheck] = []
-        for index, (exchange, tool_result) in enumerate(result_items):
-            matched_call = self._resolve_tool_call_for_result(exchange, tool_result)
+        for index, (tool_result, matched_call) in enumerate(result_items):
             if matched_call is None:
                 # Fail closed: a per-tool policy is enabled but this result's identity is
                 # unverifiable, so which policy applies can't be known.
@@ -783,30 +759,26 @@ class RailsManager:
                         index=tool_result.message_index,
                     )
                 )
+        return await self._run_per_tool_checks(checks, SurfaceDirection.TOOL_RESULT, global_result)
+
+    async def _run_per_tool_checks(
+        self, checks: Sequence[_PerToolCheck], direction: SurfaceDirection, global_result: RailResult
+    ) -> RailResult:
         if not checks:
             return global_result
 
-        if self.tool_result_parallel:
-            rails = {
-                check.key: self._run_per_tool_rail(
-                    SurfaceDirection.TOOL_RESULT,
-                    check.flow,
-                    tool_call=check.tool_call,
-                    tool_result=check.tool_result,
-                    tool_definition=check.tool_definition,
-                    index=check.index,
-                )
-                for check in checks
-            }
-            per_tool_result = await self._run_rails_parallel(
-                rails, RailDirection.INPUT, max_concurrency=PER_TOOL_RAILS_MAX_CONCURRENCY
+        is_call = direction == SurfaceDirection.TOOL_CALL
+        parallel = self.tool_call_parallel if is_call else self.tool_result_parallel
+        if parallel:
+            rails = {check.key: self._run_per_tool_rail(direction, check) for check in checks}
+            result = await self._run_rails_parallel(
+                rails,
+                RailDirection.OUTPUT if is_call else RailDirection.INPUT,
+                max_concurrency=PER_TOOL_RAILS_MAX_CONCURRENCY,
             )
         else:
-            per_tool_result = await self._run_per_tool_rails_sequential(checks, SurfaceDirection.TOOL_RESULT)
-        combined_records = tuple(global_result.records) + tuple(per_tool_result.records)
-        if not per_tool_result.is_safe:
-            return replace(per_tool_result, records=combined_records)
-        return RailResult.allow(records=combined_records)
+            result = await self._run_per_tool_rails_sequential(checks, direction)
+        return replace(result, records=global_result.records + result.records)
 
     def _flows_to_run(
         self, direction: RailDirection, configured: list[str], enabled: Union[bool, list[str]]
@@ -842,20 +814,6 @@ class RailsManager:
             return []
         requested = {_get_flow_name(name) or name for name in enabled}
         return [flow for flow in configured if (_get_flow_name(flow) or flow) in requested]
-
-    @staticmethod
-    def _resolve_tool_call_for_result(exchange: ToolExchange, tool_result: ToolResult) -> Optional[ToolCall]:
-        """The prior call a result belongs to, resolved by call id, or None if unresolvable.
-
-        ``tool_result.name`` is caller-supplied and untrusted for policy selection: a client
-        could claim a different (or no) tool to dodge that tool's configured checks. Only a
-        call id that resolves to exactly one prior call identifies the tool; an unresolved
-        or ambiguous call id resolves to None, never to the supplied name.
-        """
-        matching_calls = [call for call in exchange.calls if call.id == tool_result.call_id]
-        if len(matching_calls) == 1:
-            return matching_calls[0]
-        return None
 
     async def _run_rail(
         self,
@@ -946,35 +904,30 @@ class RailsManager:
             violations.extend(reported)
         return violations_outcome(violations)
 
-    async def _run_per_tool_rail(
-        self,
-        direction: SurfaceDirection,
-        flow: str,
-        tool_call: ToolCall,
-        tool_result: Optional[ToolResult] = None,
-        tool_definition: Optional[Tool] = None,
-        # Where the checked item sits: the call's position in tool_calls, or the result's message position.
-        index: Optional[int] = None,
-    ) -> RailResult:
-        """Dispatch one per-tool rail, passing the resolved ToolCall/ToolResult/Tool through."""
+    async def _run_per_tool_rail(self, direction: SurfaceDirection, check: _PerToolCheck) -> RailResult:
+        """Run the compiled flow on the tool item selected by the caller."""
+        flow = check.flow
+        tool_call = check.tool_call
         tool_name = tool_call.function.name or tool_call.type
         rail_direction = RailDirection.OUTPUT if direction == SurfaceDirection.TOOL_CALL else RailDirection.INPUT
         rail_type = "tool_call" if direction == SurfaceDirection.TOOL_CALL else "tool_result"
         with rail_span(self._tracer, flow, rail_direction) as span:
             rail_execution = await self._per_tool_rails[(direction, flow)].execute(
-                [], tool_call=tool_call, tool_result=tool_result, tool_definition=tool_definition
+                [], tool_call=tool_call, tool_result=check.tool_result, tool_definition=check.tool_definition
             )
             result = _rail_result(rail_execution.outcome)
             if not result.is_safe:
                 result = replace(result, triggered_rail=_get_flow_name(flow) or flow)
-                result = replace(result, tool_violations=(_per_tool_violation(result, direction, tool_call, index),))
+                result = replace(
+                    result, tool_violations=(_per_tool_violation(result, direction, tool_call, check.index),)
+                )
             record = _rail_call_record(flow, rail_type, result, rail_execution.llm_calls, tool_name=tool_name)
             result = replace(result, records=(record,))
             mark_rail_stop(span, result.is_safe)
             if self._content_capture_enabled:
                 content: dict[str, Any] = {"tool_name": tool_name, "tool_call": tool_call.to_dict()}
-                if tool_result is not None:
-                    content["tool_result"] = tool_result.to_dict()
+                if check.tool_result is not None:
+                    content["tool_result"] = check.tool_result.to_dict()
                 set_rail_content(
                     span,
                     content,
@@ -1071,14 +1024,7 @@ class RailsManager:
         req_id = get_request_id()
         collected: list[RailCallRecord] = []
         for check in checks:
-            result = await self._run_per_tool_rail(
-                direction,
-                check.flow,
-                tool_call=check.tool_call,
-                tool_result=check.tool_result,
-                tool_definition=check.tool_definition,
-                index=check.index,
-            )
+            result = await self._run_per_tool_rail(direction, check)
             collected.extend(result.records)
             log.debug("[%s] %s flow %s result %s", req_id, direction.value, check.flow, result)
             if not result.is_safe:
